@@ -216,10 +216,10 @@ struct SchedState {
     /// Non-admitted sessions that collided, in arrival order (escalation rank).
     /// Cleared when a session is admitted; drives the Retry-After backoff.
     outsiders: Vec<String>,
-    /// Sessions that already received their single immediate 503. Sticky across
-    /// evictions/admissions (cleared only on idle unload) so a returning evicted
-    /// session is HELD on re-entry instead of bouncing a fresh first-collision
-    /// 503 every time it collides.
+    /// Sessions that already received their single immediate 503 for the current
+    /// outside-episode (i.e. they've been told to wait). Cleared when the session
+    /// is admitted again, so each eviction episode gets one fresh 503 — but
+    /// within an episode, retries are HELD instead of bouncing fresh 503s.
     seen: Vec<String>,
     /// Session id of the request currently executing in the serial slot. It is
     /// protected from eviction even if its lease lapses mid-stream.
@@ -763,7 +763,7 @@ fn sched_admit(
         sched.admitted.insert(0, sid.to_string());
         sched.last_active.insert(sid.to_string(), now);
         sched.outsiders.retain(|s| s != sid);
-        mark_seen(sched, sid);
+        sched.seen.retain(|s| s != sid);
         return (true, 0);
     }
 
@@ -771,7 +771,7 @@ fn sched_admit(
         sched.admitted.insert(0, sid.to_string());
         sched.last_active.insert(sid.to_string(), now);
         sched.outsiders.retain(|s| s != sid);
-        mark_seen(sched, sid);
+        sched.seen.retain(|s| s != sid);
         return (true, 0);
     }
 
@@ -791,7 +791,7 @@ fn sched_admit(
         sched.admitted.insert(0, sid.to_string());
         sched.last_active.insert(sid.to_string(), now);
         sched.outsiders.retain(|s| s != sid);
-        mark_seen(sched, sid);
+        sched.seen.retain(|s| s != sid);
         eprintln!(
             "  sched: evicted '{}' (idle past lease), admitted '{}'",
             evicted, sid
@@ -812,8 +812,8 @@ fn sched_admit(
     (false, retry)
 }
 
-/// Remember a session has been part of the rotation (admitted or denied), so a
-/// future collision is recognized as a retry and HELD instead of 503'd again.
+/// Remember a session has received its single 503 for this outside-episode, so a
+/// retry is HELD instead of 503'd again. Cleared on re-admission.
 fn mark_seen(sched: &mut SchedState, sid: &str) {
     if !sched.seen.iter().any(|s| s == sid) {
         sched.seen.push(sid.to_string());
@@ -1113,14 +1113,18 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
         let lease = Duration::from_secs(shared.config.lease_secs);
         if let Some(ref sid) = sid {
             let mut sc = shared.sched.lock().unwrap();
-            // Was this session already denied once (got its single 503)? i.e.
-            // this is a retry. Sticky across evictions/admissions so a returning
-            // session is held instead of bouncing fresh 503s every collision.
+            // Was this session already told to wait (got its single 503 for the
+            // current outside-episode)? i.e. this is a retry. `seen` is cleared
+            // when the session is admitted again, so the NEXT eviction episode
+            // gets a fresh one-503 — but within an episode retries are held,
+            // never bouncing fresh 503s every collision.
             let is_retry = sc.outsiders.iter().any(|s| s == sid)
                 || sc.seen.iter().any(|s| s == sid);
             let (admit, retry) = sched_admit(&mut sc, sid, shared.config.max_sessions, lease);
             if !admit && !is_retry {
-                // First collision: one immediate 503; retries are held below.
+                // First collision of this outside-episode: one immediate 503 so
+                // the client knows it has left the warm set and will likely have
+                // to wait; retries are held below.
                 drop(sc);
                 eprintln!(
                     "  reject[sched] 503 (session '{}' collides, retry {}s)",
@@ -1138,12 +1142,12 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
             }
             if !admit {
                 // Retry: hold the request until a warm spot frees. Any session
-                // reaching here is `seen` (a fresh outsider became `seen` on its
-                // single 503 above), so it is held indefinitely — never bounced
-                // with another 503. The client's own connection/retry timeout is
-                // what bounds the wait; a dropped connection just re-queues.
-                // Wake on scheduler changes; poll on a 250ms cadence (covers
-                // lease-lapse eviction, which has no notification).
+                // reaching here is `seen` (it got its 503 for this episode), so
+                // it is held indefinitely — never bounced with another 503. The
+                // client's own connection/retry timeout is what bounds the wait;
+                // a dropped connection just re-queues. Wake on scheduler changes;
+                // poll on a 250ms cadence (covers lease-lapse eviction, which
+                // has no notification).
                 let mut admitted = false;
                 while !admitted {
                     let (guard, _) = shared.sched_cv.wait_timeout(sc, Duration::from_millis(250)).unwrap();
