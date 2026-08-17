@@ -1137,41 +1137,22 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                 return;
             }
             if !admit {
-                // Retry: hold the request until a warm spot frees or hold_ms
-                // elapses. Wake on scheduler changes; poll on a 250ms cadence
-                // (covers lease-lapse eviction, which has no notification).
-                let deadline = Instant::now() + Duration::from_millis(model.hold_ms);
+                // Retry: hold the request until a warm spot frees. Any session
+                // reaching here is `seen` (a fresh outsider became `seen` on its
+                // single 503 above), so it is held indefinitely — never bounced
+                // with another 503. The client's own connection/retry timeout is
+                // what bounds the wait; a dropped connection just re-queues.
+                // Wake on scheduler changes; poll on a 250ms cadence (covers
+                // lease-lapse eviction, which has no notification).
                 let mut admitted = false;
-                let mut retry = retry;
                 while !admitted {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    let wait = Duration::from_millis(250).min(deadline - now);
-                    let (guard, _) = shared.sched_cv.wait_timeout(sc, wait).unwrap();
+                    let (guard, _) = shared.sched_cv.wait_timeout(sc, Duration::from_millis(250)).unwrap();
                     sc = guard;
-                    let (a, r) = sched_admit(&mut sc, sid, shared.config.max_sessions, lease);
+                    let (a, _) = sched_admit(&mut sc, sid, shared.config.max_sessions, lease);
                     admitted = a;
-                    retry = r;
                 }
                 shared.sched_cv.notify_all();
                 drop(sc);
-                if !admitted {
-                    eprintln!(
-                        "  reject[sched] 503 (session '{}' held {}ms, no slot freed)",
-                        sid, model.hold_ms
-                    );
-                    respond_503(
-                        request,
-                        format!(
-                            "Busy: the active sessions have priority. Retry in {}s.",
-                            retry
-                        ),
-                        retry,
-                    );
-                    return;
-                }
             } else {
                 shared.sched_cv.notify_all();
                 drop(sc);
