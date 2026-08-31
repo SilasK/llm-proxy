@@ -1,0 +1,58 @@
+{
+  "default_model": "qwen",
+  "idle_timeout_secs": 1800,
+  "lease_secs": 75,
+  "max_sessions": 2,
+  "sched_hold_ms": 240000,
+  "slot_retention_secs": 604800,
+  "slot_max_bytes": 536870912000,
+  "llama_server_bin": "llama-server",
+  "models": {
+    "qwen": {
+      "name": "Qwen3.8-27B-MTP",
+      "engine": "llamacpp",
+      "port": 8082,
+      "aliases": ["Gamer/qwen3.6mtp", "qwen", "qwen3.8"],
+      "model_path": "/path/to/Qwen3.8-27B-AD-Q5_K-Q4_K.gguf",
+      "ctx_size": 200000,
+      "wait_ms": 300000,
+      "drain_ms": 60000,
+      "hold_ms": 85000,
+      "retry_secs": 60,
+      "max_concurrent": 1,
+      "slot_save_path": "./slots/",
+      "log_path": "./logs/qwen.log",
+      "extra_flags": [
+        "--flash-attn", "on",
+        "--cache-type-k", "q4_0",
+        "--cache-type-v", "q4_0",
+        "--spec-type", "draft-mtp",
+        "--batch-size", "2048",
+        "--mlock",
+        "--cache-ram", "16384",
+        "--kv-unified",
+        "--cache-reuse", "256",
+        "-np", "1",
+        "-lv", "4",
+        "--reasoning", "on",
+        "--reasoning-budget", "1024",
+        "--reasoning-format", "deepseek",
+        "--reasoning-preserve",
+        "--ctx-checkpoints", "6",
+        "--slot-save-path", "./slots/"
+      ]
+    },
+    "qwen-vllm": {
+      "name": "Qwen3.6-27B-MTP",
+      "engine": "vllm",
+      "port": 8091,
+      "serve": ["vllm", "serve", "/path/to/qwen3.6-27b-int4", "--host", "127.0.0.1", "--port", "8091", "--served-model-name", "Qwen3.6-27B-MTP", "--max-model-len", "32768", "--max-num-seqs", "8", "--gpu-memory-utilization", "0.93", "--enable-prefix-caching"],
+      "wait_ms": 300000,
+      "drain_ms": 60000,
+      "hold_ms": 85000,
+      "retry_secs": 60,
+      "log_path": "./logs/qwen-vllm.log",
+      "aliases": ["qwen-vllm"]
+    }
+  }
+}

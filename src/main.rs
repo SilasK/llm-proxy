@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 // ---------------------------------------------------------------------------
@@ -55,6 +55,12 @@ struct ModelConfig {
     /// Client-facing aliases (e.g. "Gamer/qwen3.6mtp") that resolve to this key.
     #[serde(default)]
     aliases: Vec<String>,
+    /// Directory for disk slot save/restore (`--slot-save-path` on the llama-server
+    /// cmdline). When set, the proxy saves an evicted session's KV+recurrent state
+    /// to `<dir>/<session>.bin` and restores it on re-admit so a session switch
+    /// resumes from cache instead of a full re-prefill.
+    #[serde(default)]
+    slot_save_path: Option<String>,
 }
 
 fn default_n_gpu_layers() -> String {
@@ -95,8 +101,25 @@ struct AppConfig {
     /// Retry-After until an admitted session goes quiet past the lease.
     #[serde(default = "default_max_sessions")]
     max_sessions: usize,
+    /// Session-scheduler hold cap (ms): a seen/warm session that collides with a
+    /// busy warm set is HELD server-side up to this long instead of being 503'd.
+    /// Once the cap elapses the request gets a retryable 503 + Retry-After, so
+    /// the client's retry loop re-queues it (a longer hold would instead trip the
+    /// client HTTP stack's headers timeout, which is NOT retried and kills the
+    /// request). Must stay below the client's headers timeout (undici default
+    /// 300s) so the 503 lands before the abort.
+    #[serde(default = "default_sched_hold_ms")]
+    sched_hold_ms: u64,
     #[serde(default)]
     llama_server_bin: String,
+    /// Disk slot-save retention: delete snapshot files older than this (default
+    /// 7 days). Combined with `slot_max_bytes`, keeps `slots/` bounded.
+    #[serde(default = "default_slot_retention_secs")]
+    slot_retention_secs: u64,
+    /// Disk slot-save cap: prune oldest snapshots while total size exceeds this
+    /// (default 500 GiB).
+    #[serde(default = "default_slot_max_bytes")]
+    slot_max_bytes: u64,
     models: HashMap<String, ModelConfig>,
 }
 
@@ -108,6 +131,19 @@ fn default_lease_secs() -> u64 {
 }
 fn default_max_sessions() -> usize {
     2
+}
+/// Default session-scheduler hold cap: 4 minutes. Holds the connection (no
+/// headers) while a warm spot is busy, then falls back to a retryable 503 so
+/// the client retries and eventually gets in — instead of the client's HTTP
+/// stack silently aborting on its own headers timeout with no retry.
+fn default_sched_hold_ms() -> u64 {
+    240_000
+}
+fn default_slot_retention_secs() -> u64 {
+    7 * 24 * 3600
+}
+fn default_slot_max_bytes() -> u64 {
+    500 * 1024 * 1024 * 1024
 }
 
 #[derive(Deserialize)]
@@ -122,6 +158,71 @@ fn extract_model(body: &[u8]) -> Option<String> {
     serde_json::from_slice::<ChatBody>(body)
         .ok()
         .and_then(|c| c.model)
+}
+
+/// Extract a short "session description" for the dashboard: the first sentence
+/// of the FIRST user message in the request body (opencode re-sends the full
+/// history, so the first user message is the session's initial task — a stable
+/// label for what the session is about). Log-only; the forwarded body is
+/// untouched.
+fn extract_prompt_desc(body: &[u8]) -> String {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return String::new();
+    };
+    let Some(msgs) = v.get("messages").and_then(|m| m.as_array()) else {
+        return String::new();
+    };
+    for m in msgs {
+        if m.get("role").and_then(|r| r.as_str()) != Some("user") {
+            continue;
+        }
+        let text = match m.get("content") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(parts)) => {
+                let mut t = String::new();
+                for p in parts {
+                    if let Some(txt) = p.get("text").and_then(|x| x.as_str()) {
+                        t.push_str(txt);
+                    }
+                }
+                t
+            }
+            _ => continue,
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        // Collapse whitespace/newlines into single spaces so the log line stays
+        // one line.
+        let mut flat = String::with_capacity(text.len());
+        let mut prev_space = true;
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                if !prev_space {
+                    flat.push(' ');
+                }
+                prev_space = true;
+            } else {
+                flat.push(ch);
+                prev_space = false;
+            }
+        }
+        let flat = flat.trim();
+        // Cut at the first sentence terminator (. ! ?), capped at 80 chars.
+        let mut cut = flat.len();
+        for (i, ch) in flat.char_indices() {
+            if ch == '.' || ch == '!' || ch == '?' {
+                cut = i + 1;
+                break;
+            }
+        }
+        let end = flat.floor_char_boundary(cut.min(80));
+        let mut desc = flat[..end].trim().to_string();
+        // Never let a stray quote break the `desc="..."` journal format.
+        desc = desc.replace('"', "'");
+        return desc;
+    }
+    String::new()
 }
 
 fn resolve_model_key(config: &AppConfig, model: &str) -> Result<String, String> {
@@ -172,7 +273,7 @@ fn rewrite_body_model(body: &[u8], canonical: &str) -> Vec<u8> {
 
 fn load_config() -> AppConfig {
     let config_path = env::var("LLM_MODELS_CONFIG")
-        .unwrap_or_else(|_| "/home/silask/llm/models.json".to_string());
+        .unwrap_or_else(|_| "models.json".to_string());
     let data = fs::read_to_string(&config_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {}", config_path, e));
     serde_json::from_str(&data)
@@ -216,10 +317,12 @@ struct SchedState {
     /// Non-admitted sessions that collided, in arrival order (escalation rank).
     /// Cleared when a session is admitted; drives the Retry-After backoff.
     outsiders: Vec<String>,
-    /// Sessions that already received their single immediate 503 for the current
-    /// outside-episode (i.e. they've been told to wait). Cleared when the session
-    /// is admitted again, so each eviction episode gets one fresh 503 — but
-    /// within an episode, retries are HELD instead of bouncing fresh 503s.
+    /// Sessions that must NEVER be 503'd again — anyone ever admitted (or
+    /// already told to wait once). Sticky across evictions/admissions (cleared
+    /// only on idle unload), so a returning previously-warm session is HELD on
+    /// re-entry instead of bouncing a fresh 503 every time it collides. Only a
+    /// session that has never been admitted gets one informational 503 on its
+    /// first collision.
     seen: Vec<String>,
     /// Session id of the request currently executing in the serial slot. It is
     /// protected from eviction even if its lease lapses mid-stream.
@@ -234,6 +337,37 @@ impl Default for SchedState {
             outsiders: Vec::new(),
             seen: Vec::new(),
             current: None,
+        }
+    }
+}
+
+/// Disk KV swap tracking for the serial (`-np 1`) llama-server slot.
+///
+/// The proxy serializes requests through one backend slot; a session switch
+/// wipes the previous session's KV (a full re-prefill on the next return). To
+/// preserve warm sessions, the proxy snapshots the slot state to disk
+/// (`slot_save_path`) on eviction and restores it on re-admission.
+///
+/// Tracking is deliberately conservative: `owner` records which session's KV we
+/// believe currently occupies the slot, and `empty` whether the slot is known
+/// to hold nothing. A save only happens when the slot actually holds the
+/// outgoing session's KV (owner is Some and differs from the incoming session);
+/// a restore only happens when the incoming session has a snapshot AND the slot
+/// is either empty or currently holding a different, saved session. An adopted
+/// backend (proxy restart preserving warm KV) has `owner=None, empty=false`:
+/// we do not know what is in the slot, so we never blindly restore over it.
+struct SlotSwap {
+    /// Session id whose KV currently occupies the serial slot (None = unknown).
+    owner: Option<String>,
+    /// True when the slot is known to be empty (fresh spawn, or after a kill).
+    empty: bool,
+}
+
+impl Default for SlotSwap {
+    fn default() -> Self {
+        SlotSwap {
+            owner: None,
+            empty: true,
         }
     }
 }
@@ -255,6 +389,9 @@ struct Shared {
     // Woken when scheduler state changes (admissions, evictions, stream
     // completions) so a held outsider re-checks for a free warm spot.
     sched_cv: Condvar,
+    // Which session's KV currently occupies the serial llama-server slot
+    // (`-np 1`, single slot). Drives disk save/restore on session switches.
+    slot_swap: Mutex<SlotSwap>,
 }
 
 /// RAII guard that returns a llamacpp concurrency permit on drop. Held for the
@@ -377,6 +514,13 @@ fn reconcile_backends(shared: &Shared) {
                         port: model.port,
                         last_request: Instant::now(),
                     });
+                    // Adopted backend: a warm session's KV may still be in the
+                    // slot, but we don't know which. Mark it unknown (not empty)
+                    // so the swap logic never blindly restores over it.
+                    *shared.slot_swap.lock().unwrap() = SlotSwap {
+                        owner: None,
+                        empty: false,
+                    };
                 }
             }
             continue;
@@ -428,7 +572,7 @@ fn spawn_model(shared: &Shared, model: &ModelConfig) -> Result<Child, String> {
             ));
         }
         let bin = if shared.config.llama_server_bin.is_empty() {
-            "/home/silask/llama.cpp/build/bin/llama-server".to_string()
+            "llama-server".to_string()
         } else {
             shared.config.llama_server_bin.clone()
         };
@@ -671,6 +815,8 @@ fn loader_main(shared: Arc<Shared>) {
                 s.loading = false;
                 s.target = None;
                 drop(s);
+                // Fresh llama-server: its slot is empty.
+                *shared.slot_swap.lock().unwrap() = SlotSwap::default();
                 shared.loaded_cv.notify_all();
                 eprintln!(
                     "loader: {} ready on :{} (spawn {}s)",
@@ -699,8 +845,14 @@ fn loader_main(shared: Arc<Shared>) {
 
 fn idle_main(shared: Arc<Shared>) {
     let idle_timeout = Duration::from_secs(shared.config.idle_timeout_secs);
+    let mut prune_counter = 0u32;
     loop {
         thread::sleep(Duration::from_secs(30));
+        // Prune slot snapshots roughly every 2 hours (240 × 30s ticks).
+        prune_counter += 1;
+        if prune_counter % 240 == 0 {
+            prune_slots(&shared);
+        }
         let mut s = shared.slot.lock().unwrap();
         if s.loading {
             continue;
@@ -717,6 +869,11 @@ fn idle_main(shared: Arc<Shared>) {
                     idle_timeout.as_secs(),
                     a.pid
                 );
+                // Snapshot the current slot occupant before the KV dies, so a
+                // later reload can restore the session from disk.
+                if let Some(model) = shared.config.models.get(&a.key) {
+                    save_current_slot(&shared, model, a.port);
+                }
                 kill_process_group(a.pid);
                 let _ = Command::new("nvidia-smi")
                     .args(["--query-gpu=memory.used", "--format=csv,noheader"])
@@ -731,6 +888,9 @@ fn idle_main(shared: Arc<Shared>) {
             sc.outsiders.clear();
             sc.seen.clear();
             sc.current = None;
+            drop(sc);
+            // Next load spawns an empty slot.
+            *shared.slot_swap.lock().unwrap() = SlotSwap::default();
         }
     }
 }
@@ -763,7 +923,7 @@ fn sched_admit(
         sched.admitted.insert(0, sid.to_string());
         sched.last_active.insert(sid.to_string(), now);
         sched.outsiders.retain(|s| s != sid);
-        sched.seen.retain(|s| s != sid);
+        mark_seen(sched, sid);
         return (true, 0);
     }
 
@@ -771,7 +931,7 @@ fn sched_admit(
         sched.admitted.insert(0, sid.to_string());
         sched.last_active.insert(sid.to_string(), now);
         sched.outsiders.retain(|s| s != sid);
-        sched.seen.retain(|s| s != sid);
+        mark_seen(sched, sid);
         return (true, 0);
     }
 
@@ -791,7 +951,7 @@ fn sched_admit(
         sched.admitted.insert(0, sid.to_string());
         sched.last_active.insert(sid.to_string(), now);
         sched.outsiders.retain(|s| s != sid);
-        sched.seen.retain(|s| s != sid);
+        mark_seen(sched, sid);
         eprintln!(
             "  sched: evicted '{}' (idle past lease), admitted '{}'",
             evicted, sid
@@ -812,8 +972,10 @@ fn sched_admit(
     (false, retry)
 }
 
-/// Remember a session has received its single 503 for this outside-episode, so a
-/// retry is HELD instead of 503'd again. Cleared on re-admission.
+/// Remember a session must never be 503'd again: anyone ever admitted to a warm
+/// spot (or already told to wait once) is sticky here until idle unload, so a
+/// returning evicted session is HELD instead of bouncing a fresh first-collision
+/// 503 every time it collides.
 fn mark_seen(sched: &mut SchedState, sid: &str) {
     if !sched.seen.iter().any(|s| s == sid) {
         sched.seen.push(sid.to_string());
@@ -836,6 +998,206 @@ fn renew_session(shared: &Shared, sid: &str) {
 // HTTP helpers
 // ---------------------------------------------------------------------------
 
+/// Sanitize a session id into a safe filename stem (no path separators).
+fn slot_stem(sid: &str) -> String {
+    let mut out = String::with_capacity(sid.len());
+    for c in sid.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.len() > 120 {
+        out.truncate(120);
+    }
+    out
+}
+
+/// True if this session has a disk KV snapshot under the model's
+/// `slot_save_path`. Survives idle unload / proxy restart clearing the
+/// scheduler's in-RAM `seen` set, so a returning previously-warm session is
+/// still recognized as warm and never 503'd.
+fn session_has_disk_state(model: &ModelConfig, sid: &str) -> bool {
+    let Some(dir) = &model.slot_save_path else {
+        return false;
+    };
+    Path::new(dir).join(format!("{}.bin", slot_stem(sid))).exists()
+}
+
+/// POST /slots/0?action=save|restore to the llama-server backend. Runs while the
+/// proxy holds the serial lock, so the backend slot is idle (previous stream
+/// completed). Returns true on a 2xx.
+fn slot_save_restore(port: u16, action: &str, filename: &str) -> bool {
+    let url = format!("http://127.0.0.1:{}/slots/0?action={}", port, action);
+    let body = json!({ "filename": filename }).to_string();
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .build();
+    match agent.post(&url).send_string(&body) {
+        Ok(resp) => {
+            let ok = resp.status() >= 200 && resp.status() < 300;
+            eprintln!(
+                "  slot{}: '{}' -> HTTP {}",
+                action, filename, resp.status()
+            );
+            ok
+        }
+        Err(e) => {
+            eprintln!("  slot{}: '{}' failed: {}", action, filename, e);
+            false
+        }
+    }
+}
+
+/// On a serial-lock session switch, persist the outgoing session's KV to disk
+/// and restore the incoming session's. Called just before forwarding, when the
+/// backend slot is idle. No-op unless the model has `slot_save_path` configured.
+fn maybe_swap_slot(shared: &Shared, model: &ModelConfig, sid: &str, port: u16) {
+    let Some(dir) = &model.slot_save_path else {
+        return;
+    };
+    if model.engine != "llamacpp" || model.max_concurrent > 1 {
+        return;
+    }
+
+    let stem = slot_stem(sid);
+    let snapshot = Path::new(dir).join(format!("{}.bin", stem));
+
+    // Claim the slot for this session and read who previously owned it.
+    let (prev, slot_empty) = {
+        let mut sw = shared.slot_swap.lock().unwrap();
+        let p = sw.owner.clone();
+        let e = sw.empty;
+        sw.owner = Some(sid.to_string());
+        sw.empty = false;
+        (p, e)
+    };
+
+    // The slot currently holds `prev`'s KV (a different session): snapshot it
+    // before restoring `sid` overwrites the slot. `had_prev` only counts a
+    // *different* session — consecutive requests of the same session must not
+    // self-restore, since a restore clears the slot's in-RAM context
+    // checkpoints (forcing a full re-prefill on hybrid-recurrent models).
+    let had_prev = prev.as_deref().is_some_and(|p| p != sid);
+    if let Some(ref prev) = prev {
+        if prev != sid {
+            slot_save_restore(port, "save", &format!("{}.bin", slot_stem(prev)));
+        }
+    }
+
+    // Restore `sid`'s state if we have a snapshot for it and the slot is empty
+    // (fresh spawn / post-kill) or was just saved (a different session was in
+    // the slot). Never restore over an unknown/adopted slot.
+    if snapshot.exists() && (slot_empty || had_prev) {
+        slot_save_restore(port, "restore", &format!("{}.bin", stem));
+    }
+}
+
+/// Snapshot the current slot occupant's KV before the backend is killed (idle
+/// unload or model switch), so a later reload can restore the session from
+/// disk. No-op unless the model has `slot_save_path` and a known owner.
+fn save_current_slot(shared: &Shared, model: &ModelConfig, port: u16) {
+    let Some(dir) = &model.slot_save_path else {
+        return;
+    };
+    let owner = shared.slot_swap.lock().unwrap().owner.clone();
+    let Some(owner) = owner else {
+        return;
+    };
+    if !Path::new(dir).is_dir() {
+        return;
+    }
+    slot_save_restore(port, "save", &format!("{}.bin", slot_stem(&owner)));
+}
+
+/// Prune the disk slot-save directory: drop snapshots older than
+/// `slot_retention_secs`, then evict oldest snapshots while the total exceeds
+/// `slot_max_bytes`. Runs periodically from the idle thread so `slots/` stays
+/// bounded without any manual cleanup.
+fn prune_slots(shared: &Shared) {
+    let retention = Duration::from_secs(shared.config.slot_retention_secs);
+    let max_bytes = shared.config.slot_max_bytes;
+
+    let mut dirs: Vec<&str> = Vec::new();
+    for m in shared.config.models.values() {
+        if let Some(d) = &m.slot_save_path {
+            if !dirs.iter().any(|x| *x == d.as_str()) {
+                dirs.push(d.as_str());
+            }
+        }
+    }
+
+    let mut freed = 0u64;
+    for &dir in &dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+
+        // 1) Age-based: delete any *.bin older than the retention window.
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("bin") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(modified) = meta.modified() {
+                    if let Ok(age) = SystemTime::now().duration_since(modified) {
+                        if age > retention {
+                            let size = meta.len();
+                            if fs::remove_file(&path).is_ok() {
+                                eprintln!("  slotsprune: removed {} ({:.1} MiB, age {:.0}d)", path.display(), size as f64 / 1048576.0, age.as_secs() as f64 / 86400.0);
+                                freed += size;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) Size-based: evict oldest first while the directory is over the cap.
+    for &dir in &dirs {
+        loop {
+            let total: u64 = fs::read_dir(dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("bin"))
+                        .filter_map(|e| e.metadata().ok())
+                        .map(|m| m.len())
+                        .sum()
+                })
+                .unwrap_or(0);
+            if total <= max_bytes {
+                break;
+            }
+            let oldest = fs::read_dir(dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("bin"))
+                        .filter_map(|e| e.metadata().ok().map(|m| (m.modified().ok(), m.len(), e.path())))
+                        .min_by_key(|(mtime, _, _)| *mtime)
+                })
+                .ok()
+                .flatten();
+            let Some((_, size, path)) = oldest else {
+                break;
+            };
+            if fs::remove_file(&path).is_ok() {
+                eprintln!("  slotsprune: evicted {} ({:.1} MiB, over cap)", path.display(), size as f64 / 1048576.0);
+                freed += size;
+            } else {
+                break;
+            }
+        }
+    }
+
+    if freed > 0 {
+        eprintln!("  slotsprune: freed {:.1} MiB total", freed as f64 / 1048576.0);
+    }
+}
+
 fn method_str(m: &Method) -> &'static str {
     match m {
         Method::Get => "GET",
@@ -848,12 +1210,39 @@ fn method_str(m: &Method) -> &'static str {
     }
 }
 
-fn respond_503(request: tiny_http::Request, body: String, retry_secs: u64) {
-    let mut resp = Response::from_string(body).with_status_code(StatusCode(503));
-    if let Ok(h) = Header::from_bytes("Retry-After", retry_secs.to_string().as_str()) {
+/// Emit an error in the OpenAI-style JSON envelope so clients (opencode /
+/// @ai-sdk) surface a consistent structured error instead of raw plain text:
+/// `{"error": {"type": ..., "message": ..., "retryable": ...}}`. A `retry_secs`
+/// sets the `Retry-After` header (and marks the error retryable).
+fn respond_error(
+    request: tiny_http::Request,
+    status: u16,
+    etype: &str,
+    message: &str,
+    retry_secs: Option<u64>,
+) {
+    let body = json!({
+        "error": {
+            "type": etype,
+            "message": message,
+            "retryable": retry_secs.is_some(),
+        }
+    })
+    .to_string();
+    let mut resp = Response::from_string(body).with_status_code(StatusCode(status));
+    if let Ok(h) = Header::from_bytes("Content-Type", "application/json") {
         resp = resp.with_header(h);
     }
+    if let Some(r) = retry_secs {
+        if let Ok(h) = Header::from_bytes("Retry-After", r.to_string().as_str()) {
+            resp = resp.with_header(h);
+        }
+    }
     let _ = request.respond(resp);
+}
+
+fn respond_503(request: tiny_http::Request, body: String, retry_secs: u64) {
+    respond_error(request, 503, "service_unavailable", &body, Some(retry_secs));
 }
 
 /// Reader wrapper that runs a callback once the stream is exhausted (or
@@ -938,7 +1327,16 @@ fn forward_llm(
         .as_deref()
         .map(|s| format!(" session '{}'", s))
         .unwrap_or_default();
-    eprintln!("  fwd[{}] -> {} (model {}){}", method, backend_url, key, sid_tag);
+    let desc = extract_prompt_desc(&body);
+    let desc_tag = if desc.is_empty() {
+        String::new()
+    } else {
+        format!(" desc=\"{}\"", desc)
+    };
+    eprintln!(
+        "  fwd[{}] -> {} (model {}){}{}",
+        method, backend_url, key, sid_tag, desc_tag
+    );
 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
@@ -1006,9 +1404,12 @@ fn forward_llm(
             let elapsed = start.elapsed();
             eprintln!("  err[{}] — {} ({}s): {}{}", method, backend_url, elapsed.as_secs(), e, sid_tag);
             decr();
-            let _ = request.respond(
-                Response::from_string(format!("Backend error: {}", e))
-                    .with_status_code(StatusCode(502)),
+            respond_error(
+                request,
+                502,
+                "upstream_error",
+                &format!("Backend error: {}", e),
+                None,
             );
         }
     }
@@ -1049,9 +1450,12 @@ fn forward_buffered(
             let _ = request.respond(response);
         }
         Err(e) => {
-            let _ = request.respond(
-                Response::from_string(format!("Backend error: {}", e))
-                    .with_status_code(StatusCode(502)),
+            respond_error(
+                request,
+                502,
+                "upstream_error",
+                &format!("Backend error: {}", e),
+                None,
             );
         }
     };
@@ -1071,16 +1475,14 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
         Ok(k) => k,
         Err(msg) => {
             eprintln!("  reject 400 (unknown model {})", raw_model);
-            let _ = request
-                .respond(Response::from_string(msg).with_status_code(StatusCode(400)));
+            respond_error(request, 400, "invalid_request_error", &msg, None);
             return;
         }
     };
     let model = match shared.config.models.get(&key) {
         Some(m) => m.clone(),
         None => {
-            let _ = request
-                .respond(Response::from_string("model not configured").with_status_code(StatusCode(500)));
+            respond_error(request, 500, "server_error", "model not configured", None);
             return;
         }
     };
@@ -1103,28 +1505,34 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
     // KV-cache spots (never 503'd, they hold on the lock), and outsiders get
     // escalating 503 backoff until a spot frees.
     //
-    // Outsider policy: the FIRST collision returns a single immediate 503 (so
-    // the client sees "busy" at once); on a retry the request is HELD
-    // server-side (queued) until a warm spot frees or `hold_ms` elapses, then
-    // served. This survives clients with a fixed retry budget (opencode caps
-    // at 5) — the hold spans the `lease_secs` window, so the request is already
-    // queued when a busy warm set frees up instead of bouncing 503s.
+    // Outsider policy: only a session that has NEVER been admitted gets a single
+    // immediate 503 (so the client sees "busy" at once); everyone else — any
+    // previously-warm session or an already-503'd newcomer — is HELD server-side
+    // (queued) until a warm spot frees or `sched_hold_ms` elapses, then served.
+    // This survives clients with a fixed retry budget (opencode caps at 5) — the
+    // hold spans the `lease_secs` window, so the request is already queued when a
+    // busy warm set frees up instead of bouncing 503s. If the busy window outlasts
+    // `sched_hold_ms`, a retryable 503 + Retry-After is sent so the client's retry
+    // loop re-queues it (an indefinite hold would trip the client headers timeout,
+    // which is NOT retried and kills the request).
     let _serial = if model.engine == "llamacpp" && model.max_concurrent <= 1 {
         let lease = Duration::from_secs(shared.config.lease_secs);
         if let Some(ref sid) = sid {
+            // A session with a disk KV snapshot (it survived an idle unload /
+            // proxy restart that cleared `seen`) is still warm and must never
+            // get the newcomer 503.
+            let disk_warm = session_has_disk_state(&model, sid);
             let mut sc = shared.sched.lock().unwrap();
-            // Was this session already told to wait (got its single 503 for the
-            // current outside-episode)? i.e. this is a retry. `seen` is cleared
-            // when the session is admitted again, so the NEXT eviction episode
-            // gets a fresh one-503 — but within an episode retries are held,
-            // never bouncing fresh 503s every collision.
+            // Was this session already told to wait? `seen` is sticky: anyone
+            // ever admitted (or already 503'd once) is held here, so a returning
+            // previously-warm session never sees a fresh 503.
             let is_retry = sc.outsiders.iter().any(|s| s == sid)
-                || sc.seen.iter().any(|s| s == sid);
+                || sc.seen.iter().any(|s| s == sid)
+                || disk_warm;
             let (admit, retry) = sched_admit(&mut sc, sid, shared.config.max_sessions, lease);
             if !admit && !is_retry {
-                // First collision of this outside-episode: one immediate 503 so
-                // the client knows it has left the warm set and will likely have
-                // to wait; retries are held below.
+                // First collision ever for a brand-new session: one immediate 503
+                // so the client knows the warm set is busy; retries are held below.
                 drop(sc);
                 eprintln!(
                     "  reject[sched] 503 (session '{}' collides, retry {}s)",
@@ -1141,15 +1549,22 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                 return;
             }
             if !admit {
-                // Retry: hold the request until a warm spot frees. Any session
-                // reaching here is `seen` (it got its 503 for this episode), so
-                // it is held indefinitely — never bounced with another 503. The
-                // client's own connection/retry timeout is what bounds the wait;
-                // a dropped connection just re-queues. Wake on scheduler changes;
-                // poll on a 250ms cadence (covers lease-lapse eviction, which
-                // has no notification).
+                // Retry: hold the request until a warm spot frees, but only up
+                // to `sched_hold_ms`. Any session reaching here is `seen` (it is
+                // previously-warm or got its one 503 already), so it is never
+                // bounced with the newcomer 503 — but an indefinite hold would
+                // let the client's HTTP stack abort on its headers timeout
+                // (undici `Headers Timeout Error`, default 300s), which is NOT
+                // retried and silently kills the session's request. So once the
+                // cap elapses we send a retryable 503 + Retry-After: the client
+                // retries (503 is retryable), re-enters as a seen session, and is
+                // held again — a ~4-5min probe cadence until a warm spot frees.
+                // Wake on scheduler changes; poll on a 250ms cadence (covers
+                // lease-lapse eviction, which has no notification).
+                let hold_start = Instant::now();
+                let hold_cap = Duration::from_millis(shared.config.sched_hold_ms);
                 let mut admitted = false;
-                while !admitted {
+                while !admitted && hold_start.elapsed() < hold_cap {
                     let (guard, _) = shared.sched_cv.wait_timeout(sc, Duration::from_millis(250)).unwrap();
                     sc = guard;
                     let (a, _) = sched_admit(&mut sc, sid, shared.config.max_sessions, lease);
@@ -1157,6 +1572,23 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                 }
                 shared.sched_cv.notify_all();
                 drop(sc);
+                if !admitted {
+                    eprintln!(
+                        "  reject[sched] 503 (session '{}' held {:.0}s, warm set still busy, retry {}s)",
+                        sid,
+                        hold_cap.as_secs_f64(),
+                        model.retry_secs
+                    );
+                    respond_503(
+                        request,
+                        format!(
+                            "Busy: the active sessions still have priority. Retry in {}s.",
+                            model.retry_secs
+                        ),
+                        model.retry_secs,
+                    );
+                    return;
+                }
             } else {
                 shared.sched_cv.notify_all();
                 drop(sc);
@@ -1229,6 +1661,9 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
 
     match decision {
         Decision::Serve(port) => {
+            if let Some(ref sid) = sid {
+                maybe_swap_slot(&shared, &model, sid, port);
+            }
             forward_llm(
                 Arc::clone(&shared),
                 request,
@@ -1259,16 +1694,21 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
             // headroom never sees a 503. Longer loads fall back to 503.
             let hold = Duration::from_millis(model.hold_ms);
             match wait_loaded(&shared, &key, model.port, hold) {
-                Ok(port) => forward_llm(
-                    Arc::clone(&shared),
-                    request,
-                    &path,
-                    body,
-                    &key,
-                    &canonical,
-                    port,
-                    sid.clone(),
-                ),
+                Ok(port) => {
+                    if let Some(ref sid) = sid {
+                        maybe_swap_slot(&shared, &model, sid, port);
+                    }
+                    forward_llm(
+                        Arc::clone(&shared),
+                        request,
+                        &path,
+                        body,
+                        &key,
+                        &canonical,
+                        port,
+                        sid.clone(),
+                    );
+                }
                 Err(e) => {
                     let retry_s = model.retry_secs.max(1);
                     let msg = match e {
@@ -1294,23 +1734,77 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                 }
             }
         }
-        // Model already loading (not the triggering request): 503 immediately,
-        // never post a second load for it.
+        // Model already loading: a warm session (sticky-seen or disk-warm) is
+        // HELD until the model is ready — it must never be bounced with a 503.
+        // Only a brand-new outsider gets the immediate 503 + Retry-After.
         Decision::Loading => {
-            let retry_s = model.retry_secs.max(1);
-            let sid_ctx = sid
-                .as_deref()
-                .map(|s| format!(" session '{}'", s))
-                .unwrap_or_default();
-            eprintln!("  reject 503 (already loading {}){}", key, sid_ctx);
-            respond_503(
-                request,
-                format!(
-                    "Model '{}' is loading. Retry in {}s.",
-                    model.name, retry_s
-                ),
-                retry_s,
-            );
+            let warm = match sid.as_deref() {
+                Some(s) => {
+                    let sc = shared.sched.lock().unwrap();
+                    sc.seen.iter().any(|x| x == s)
+                        || sc.outsiders.iter().any(|x| x == s)
+                        || session_has_disk_state(&model, s)
+                }
+                None => false,
+            };
+            if warm {
+                let hold = Duration::from_millis(model.hold_ms);
+                match wait_loaded(&shared, &key, model.port, hold) {
+                    Ok(port) => {
+                        if let Some(ref sid) = sid {
+                            maybe_swap_slot(&shared, &model, sid, port);
+                        }
+                        forward_llm(
+                            Arc::clone(&shared),
+                            request,
+                            &path,
+                            body,
+                            &key,
+                            &canonical,
+                            port,
+                            sid.clone(),
+                        );
+                    }
+                    Err(e) => {
+                        let retry_s = model.retry_secs.max(1);
+                        let msg = match e {
+                            Some(err) => format!(
+                                "Model '{}' failed to load. {} Retry in {}s.",
+                                model.name, err, retry_s
+                            ),
+                            None => format!(
+                                "Model '{}' is still loading. Retry in {}s.",
+                                model.name, retry_s
+                            ),
+                        };
+                        let sid_ctx = sid
+                            .as_deref()
+                            .map(|s| format!(" session '{}'", s))
+                            .unwrap_or_default();
+                        eprintln!(
+                            "  reject 503 (warm session held {}s, still loading){}",
+                            hold.as_secs(),
+                            sid_ctx
+                        );
+                        respond_503(request, msg, retry_s);
+                    }
+                }
+            } else {
+                let retry_s = model.retry_secs.max(1);
+                let sid_ctx = sid
+                    .as_deref()
+                    .map(|s| format!(" session '{}'", s))
+                    .unwrap_or_default();
+                eprintln!("  reject 503 (already loading {}){}", key, sid_ctx);
+                respond_503(
+                    request,
+                    format!(
+                        "Model '{}' is loading. Retry in {}s.",
+                        model.name, retry_s
+                    ),
+                    retry_s,
+                );
+            }
         }
     }
 }
@@ -1353,6 +1847,7 @@ fn main() {
         llamacpp_sem: Mutex::new(max_concurrent),
         sched: Mutex::new(SchedState::default()),
         sched_cv: Condvar::new(),
+        slot_swap: Mutex::new(SlotSwap::default()),
     });
 
     // Reconcile backends from a previous proxy instance: adopt healthy ones so
@@ -1389,8 +1884,7 @@ fn main() {
             .map(|h| h.value.as_str());
 
         if auth != Some(&format!("Bearer {}", api_key)) {
-            let _ = request
-                .respond(Response::from_string("Unauthorized").with_status_code(StatusCode(401)));
+            respond_error(request, 401, "authentication_error", "Unauthorized", None);
             continue;
         }
 
@@ -1434,11 +1928,12 @@ fn main() {
             match backend_port {
                 Some(p) => forward_buffered(request, &path, &method, body, p),
                 None => {
-                    let _ = request.respond(
-                        Response::from_string(
-                            "No model loaded. Issue a chat request to load the default model.",
-                        )
-                        .with_status_code(StatusCode(503)),
+                    respond_error(
+                        request,
+                        503,
+                        "service_unavailable",
+                        "No model loaded. Issue a chat request to load the default model.",
+                        None,
                     );
                 }
             }
@@ -1465,7 +1960,7 @@ mod tests {
               "name": "Qwen3.6-27B-MTP",
               "engine": "vllm",
               "port": 8091,
-              "serve": ["/home/silask/llm/.venv-vllm/bin/vllm", "serve", "/m", "--port", "8091"],
+              "serve": ["vllm", "serve", "/path/to/model", "--port", "8091"],
               "wait_ms": 300000,
               "aliases": ["Gamer/qwen3.6mtp", "qwen"]
             },
@@ -1532,6 +2027,27 @@ mod tests {
     }
 
     #[test]
+    fn extracts_first_user_sentence_as_desc() {
+        let body = br#"{"model":"qwen","messages":[
+            {"role":"system","content":"be brief"},
+            {"role":"user","content":"Refactor the auth module.\n\nSplit it in two and add tests."},
+            {"role":"assistant","content":"done"},
+            {"role":"user","content":"ok thanks"}
+        ]}"#;
+        assert_eq!(extract_prompt_desc(body), "Refactor the auth module.");
+        // multimodal content arrays (text parts joined)
+        let body2 = br#"{"messages":[{"role":"user","content":[{"type":"text","text":"Look at this"},{"type":"image_url"}]}]}"#;
+        assert_eq!(extract_prompt_desc(body2), "Look at this");
+        // first sentence capped at 80 chars
+        let body3 = br#"{"messages":[{"role":"user","content":"aaa bbb ccc ddd eee fff ggg hhh iii jjj kkk lll mmm nnn ooo ppp qqq rrr sss ttt uuu vvv ww."}]}"#;
+        let d3 = extract_prompt_desc(body3);
+        assert!(d3.len() <= 80, "capped, got {} chars: {}", d3.len(), d3);
+        // no user message / not chat json -> empty
+        assert_eq!(extract_prompt_desc(br#"{"messages":[]}"#), "");
+        assert_eq!(extract_prompt_desc(b"nope"), "");
+    }
+
+    #[test]
     fn parses_v2_config_schema() {
         let c = test_config();
         assert_eq!(c.default_model, "qwen");
@@ -1550,6 +2066,9 @@ mod tests {
 
         // first session acquires a spot
         assert_eq!(sched_admit(&mut s, "a", 2, lease), (true, 0));
+        // being admitted marks the session sticky-seen: it must never be 503'd
+        // again, even after an eviction
+        assert!(s.seen.iter().any(|x| x == "a"));
         // same session always admitted (renews, moves to front)
         assert_eq!(sched_admit(&mut s, "a", 2, lease), (true, 0));
         // second distinct session fills the cap
@@ -1571,6 +2090,9 @@ mod tests {
         s.last_active.insert("b".to_string(), now - Duration::from_secs(61));
         assert_eq!(sched_admit(&mut s, "c", 2, lease), (true, 0));
         assert_eq!(s.admitted, vec!["c".to_string(), "a".to_string()]);
+        // the evicted previously-warm session stays sticky-seen, so a returning
+        // request for it is HELD (is_retry), never a fresh 503
+        assert!(s.seen.iter().any(|x| x == "a"));
 
         // a currently-streaming session is protected from eviction even when
         // its lease lapses

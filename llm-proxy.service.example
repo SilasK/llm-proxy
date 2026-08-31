@@ -1,0 +1,19 @@
+[Unit]
+Description=llm-proxy - thin lifecycle router (auth, model routing, vLLM/llama-server spawn/kill, idle unload)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Only signal the proxy itself on stop/restart, never its spawned backends
+# (they are in the same cgroup by default and would be killed too).
+KillMode=process
+ExecStart=/path/to/llm-proxy/target/release/llm-proxy
+EnvironmentFile=/path/to/llm-proxy.env
+WorkingDirectory=/path/to/workdir
+Restart=on-failure
+RestartSec=10
+LimitNOFILE=65536
+
+[Install]
+WantedBy=default.target

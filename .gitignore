@@ -1,1 +1,14 @@
 /target
+# env / secrets
+*.env
+llm-proxy.env
+models.json
+
+# runtime
+slots/
+logs/
+*.log
+
+# IDE
+.vscode/
+.idea/
