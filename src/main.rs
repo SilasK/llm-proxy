@@ -7,10 +7,17 @@ use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
+
+/// Inject an SSE comment into a streaming response after this much backend
+/// silence, so upstream proxies (Cloudflare 524, ~100s edge idle timeout) never
+/// see a stale origin connection during a long prefill. SSE comments (`: ...`)
+/// are ignored by compliant clients. Only applies to `text/event-stream`.
+const SSE_KEEPALIVE_SECS: Duration = Duration::from_secs(60);
+const SSE_KEEPALIVE_BYTES: &[u8] = b": keepalive\n\n";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -1290,6 +1297,110 @@ impl<R> Drop for TrackingReader<R> {
     }
 }
 
+/// Reader wrapper that injects an SSE keepalive comment when the backend is
+/// silent for `SSE_KEEPALIVE_SECS`. Wraps the underlying streaming body in a
+/// background thread + channel: the reader thread does the blocking backend
+/// reads and forwards chunks; the proxy-side read that the client drains from
+/// shows up with `SSE_KEEPALIVE_BYTES` whenever `recv_timeout` elapses first.
+/// This keeps Cloudflare's edge from timing out a connection that is genuinely
+/// processing (e.g. a long token prefill) but emitting no bytes yet.
+///
+/// The in-flight refcount is released on EOF or drop (same contract as
+/// `TrackingReader`), so a kill/abort still decrements exactly once.
+struct KeepAliveReader {
+    rx: mpsc::Receiver<io::Result<Vec<u8>>>,
+    buf: io::Cursor<Vec<u8>>,
+    on_eof: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl KeepAliveReader {
+    fn new<R>(inner: R, on_eof: Box<dyn FnOnce() + Send>) -> Self
+    where
+        R: Read + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>();
+        thread::spawn(move || {
+            let mut inner = inner;
+            let mut chunk = vec![0u8; 8192];
+            loop {
+                match inner.read(&mut chunk) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(Vec::new()));
+                        break;
+                    }
+                    Ok(n) => {
+                        if tx.send(Ok(chunk[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+        KeepAliveReader {
+            rx,
+            buf: io::Cursor::new(Vec::new()),
+            on_eof: Some(on_eof),
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(f) = self.on_eof.take() {
+            f();
+        }
+    }
+}
+
+impl Read for KeepAliveReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        // Serve any leftover buffered bytes first so a chunk that arrived whole
+        // (or a keepalive comment) is delivered without re-reading it.
+        let filled = self.buf.read(out)?;
+        if filled > 0 {
+            return Ok(filled);
+        }
+        loop {
+            match self.rx.recv_timeout(SSE_KEEPALIVE_SECS) {
+                Ok(Ok(chunk)) => {
+                    if chunk.is_empty() {
+                        self.finish();
+                        return Ok(0);
+                    }
+                    self.buf = io::Cursor::new(chunk);
+                    let n = self.buf.read(out)?;
+                    if n > 0 {
+                        return Ok(n);
+                    }
+                }
+                Ok(Err(e)) => {
+                    self.finish();
+                    return Err(e);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Backend silent for the keepalive window: emit a comment.
+                    let n = out.len().min(SSE_KEEPALIVE_BYTES.len());
+                    out[..n].copy_from_slice(&SSE_KEEPALIVE_BYTES[..n]);
+                    return Ok(n);
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    // Reader thread exited without a clean EOF (dropped).
+                    self.finish();
+                    return Ok(0);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for KeepAliveReader {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 fn forward_llm(
     shared: Arc<Shared>,
     request: tiny_http::Request,
@@ -1367,6 +1478,10 @@ fn forward_llm(
             let status = resp.status();
             let ct = resp.header("content-type").map(|s| s.to_string());
             let cl = resp.header("content-length").map(|s| s.to_string());
+            let is_sse = ct
+                .as_deref()
+                .map(|c| c.contains("text/event-stream"))
+                .unwrap_or(false);
             let reader = resp.into_reader();
             let mut hdrs: Vec<Header> = Vec::new();
             if let Some(ct) = ct {
@@ -1383,10 +1498,19 @@ fn forward_llm(
                 "  stream[{}] — {} (status {}){}",
                 method, backend_url, status, sid_tag
             );
+            // SSE responses: wrap the body so we can inject keepalive comments
+            // and stop Cloudflare from 524-ing a long prefill. Buffered JSON
+            // responses stream through as-is (KeepAliveReader must not touch
+            // them — a comment would corrupt the payload).
+            let body_reader: Box<dyn Read + Send> = if is_sse {
+                Box::new(KeepAliveReader::new(reader, Box::new(decr)))
+            } else {
+                Box::new(TrackingReader::new(reader, Box::new(decr)))
+            };
             let response = Response::new(
                 StatusCode(status as u16),
                 hdrs,
-                TrackingReader::new(reader, Box::new(decr)),
+                body_reader,
                 None,
                 None,
             );
