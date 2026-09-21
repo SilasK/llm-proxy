@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
@@ -35,6 +35,11 @@ struct ModelConfig {
     /// GGUF path for the llamacpp engine.
     #[serde(default)]
     model_path: String,
+    /// Optional per-model override for the llama-server binary. Falls back to
+    /// the global `llama_server_bin`, so a single model can run on a patched or
+    /// forked build while the others stay on the default.
+    #[serde(default)]
+    llama_server_bin: Option<String>,
     #[serde(default = "default_n_gpu_layers")]
     n_gpu_layers: String,
     #[serde(default)]
@@ -399,6 +404,15 @@ struct Shared {
     // Which session's KV currently occupies the serial llama-server slot
     // (`-np 1`, single slot). Drives disk save/restore on session switches.
     slot_swap: Mutex<SlotSwap>,
+    /// Sessions whose KV has been loaded into the *current* llama-server process
+    /// (so it may live in that process's RAM prompt cache). Cleared on
+    /// spawn/kill/adopt. The proxy cannot query llama.cpp's prompt cache, so it
+    /// tracks presence itself; the disk swap is skipped only for these sessions.
+    ram_ready: Mutex<HashSet<String>>,
+    /// Sessions where a skipped disk swap produced a full re-prefill
+    /// (`cached_tokens == 0`). They always get the disk guarantee again until a
+    /// later request shows a RAM hit.
+    ram_miss: Mutex<HashSet<String>>,
 }
 
 /// RAII guard that returns a llamacpp concurrency permit on drop. Held for the
@@ -528,6 +542,10 @@ fn reconcile_backends(shared: &Shared) {
                         owner: None,
                         empty: false,
                     };
+                    // Adopted backend: we don't know which sessions its RAM
+                    // prompt cache still holds, so require a disk restore until
+                    // each session has been served once under this process.
+                    shared.ram_ready.lock().unwrap().clear();
                 }
             }
             continue;
@@ -578,10 +596,10 @@ fn spawn_model(shared: &Shared, model: &ModelConfig) -> Result<Child, String> {
                 model.name
             ));
         }
-        let bin = if shared.config.llama_server_bin.is_empty() {
-            "llama-server".to_string()
-        } else {
-            shared.config.llama_server_bin.clone()
+        let bin = match model.llama_server_bin.clone() {
+            Some(b) if !b.is_empty() => b,
+            _ if !shared.config.llama_server_bin.is_empty() => shared.config.llama_server_bin.clone(),
+            _ => "llama-server".to_string(),
         };
         cmd = Command::new(bin);
         cmd.arg("-m").arg(&model.model_path);
@@ -824,6 +842,7 @@ fn loader_main(shared: Arc<Shared>) {
                 drop(s);
                 // Fresh llama-server: its slot is empty.
                 *shared.slot_swap.lock().unwrap() = SlotSwap::default();
+                shared.ram_ready.lock().unwrap().clear();
                 shared.loaded_cv.notify_all();
                 eprintln!(
                     "loader: {} ready on :{} (spawn {}s)",
@@ -898,6 +917,7 @@ fn idle_main(shared: Arc<Shared>) {
             drop(sc);
             // Next load spawns an empty slot.
             *shared.slot_swap.lock().unwrap() = SlotSwap::default();
+            shared.ram_ready.lock().unwrap().clear();
         }
     }
 }
@@ -1032,6 +1052,70 @@ fn session_has_disk_state(model: &ModelConfig, sid: &str) -> bool {
     Path::new(dir).join(format!("{}.bin", slot_stem(sid))).exists()
 }
 
+/// `--cache-ram <MiB>` parsed from a model's llama-server flags, or None when
+/// the RAM prompt cache is disabled/absent (then the disk swap is always used).
+fn cache_ram_mib(model: &ModelConfig) -> Option<u64> {
+    let flags = &model.extra_flags;
+    for (i, f) in flags.iter().enumerate() {
+        let val = if f == "--cache-ram" {
+            flags.get(i + 1).and_then(|v| v.parse::<u64>().ok())
+        } else {
+            f.strip_prefix("--cache-ram=").and_then(|v| v.parse::<u64>().ok())
+        };
+        if let Some(n) = val {
+            return if n == 0 { None } else { Some(n) };
+        }
+    }
+    None
+}
+
+/// Bytes a session's KV occupies under the model's `slot_save_path`:
+/// `<stem>.bin` plus its `<stem>.bin.ckpt` checkpoint sidecar. The proxy-side
+/// estimate of the RAM prompt-cache entry the session needs to stay warm.
+fn snapshot_bytes(model: &ModelConfig, sid: &str) -> u64 {
+    let Some(dir) = &model.slot_save_path else {
+        return 0;
+    };
+    let base = Path::new(dir);
+    let stem = slot_stem(sid);
+    let bin = base.join(format!("{}.bin", stem));
+    let ckpt = base.join(format!("{}.bin.ckpt", stem));
+    bin.metadata().map(|m| m.len()).unwrap_or(0)
+        + ckpt.metadata().map(|m| m.len()).unwrap_or(0)
+}
+
+/// Fraction of `--cache-ram` the admitted rotation may occupy before we stop
+/// trusting the RAM prompt cache and fall back to the disk swap. Snapshot sizes
+/// understate the live entry (the MTP draft state rides along), so keep margin.
+const RAM_SWAP_MARGIN_PCT: u64 = 70;
+
+/// True when the sessions we want the RAM prompt cache to keep warm — the
+/// current slot owner and every admitted session — fit `--cache-ram` with
+/// headroom, making the disk save/restore redundant for the switch.
+///
+/// This is an estimate: the proxy cannot query llama.cpp's prompt cache, and
+/// llama.cpp can still skip a cached entry (its `f_keep < 0.25` gate) and
+/// re-prefill. `cached_tokens` on the response is the health check for that.
+fn ram_holds_warm_set(shared: &Shared, model: &ModelConfig) -> bool {
+    let Some(budget_mib) = cache_ram_mib(model) else {
+        return false;
+    };
+    let mut ids: Vec<String> = Vec::new();
+    {
+        let sc = shared.sched.lock().unwrap();
+        ids.extend(sc.admitted.iter().cloned());
+    }
+    if let Some(o) = shared.slot_swap.lock().unwrap().owner.clone() {
+        ids.push(o);
+    }
+    ids.sort();
+    ids.dedup();
+
+    let total: u64 = ids.iter().map(|s| snapshot_bytes(model, s)).sum();
+    let limit = budget_mib.saturating_mul(1024 * 1024) / 100 * RAM_SWAP_MARGIN_PCT;
+    total > 0 && total <= limit
+}
+
 /// POST /slots/0?action=save|restore to the llama-server backend. Runs while the
 /// proxy holds the serial lock, so the backend slot is idle (previous stream
 /// completed). Returns true on a 2xx.
@@ -1059,14 +1143,16 @@ fn slot_save_restore(port: u16, action: &str, filename: &str) -> bool {
 }
 
 /// On a serial-lock session switch, persist the outgoing session's KV to disk
-/// and restore the incoming session's. Called just before forwarding, when the
-/// backend slot is idle. No-op unless the model has `slot_save_path` configured.
-fn maybe_swap_slot(shared: &Shared, model: &ModelConfig, sid: &str, port: u16) {
+/// and restore the incoming session's — UNLESS the whole warm rotation fits the
+/// RAM prompt cache, in which case the disk round-trip is skipped and llama.cpp
+/// serves the switch from RAM. Returns true when the disk swap was skipped.
+/// No-op (returns false) unless the model has `slot_save_path` configured.
+fn maybe_swap_slot(shared: &Shared, model: &ModelConfig, sid: &str, port: u16) -> bool {
     let Some(dir) = &model.slot_save_path else {
-        return;
+        return false;
     };
     if model.engine != "llamacpp" || model.max_concurrent > 1 {
-        return;
+        return false;
     }
 
     let stem = slot_stem(sid);
@@ -1081,6 +1167,26 @@ fn maybe_swap_slot(shared: &Shared, model: &ModelConfig, sid: &str, port: u16) {
         sw.empty = false;
         (p, e)
     };
+
+    // RAM-warm switch: skip the disk round-trip when the incoming session and
+    // the outgoing one have both been served under this backend (so their KV may
+    // be in its RAM prompt cache) and the whole admitted rotation fits
+    // `--cache-ram`. `slot_empty` is true right after a spawn, when the RAM
+    // cache is empty and a disk restore is still required. A session that
+    // already missed on a skip (`ram_miss`) always gets the disk guarantee.
+    let ready = {
+        let r = shared.ram_ready.lock().unwrap();
+        r.contains(sid) && prev.as_deref().map(|p| r.contains(p)).unwrap_or(false)
+    };
+    let disowned = shared.ram_miss.lock().unwrap().contains(sid);
+    if !slot_empty && ready && !disowned && ram_holds_warm_set(shared, model) {
+        eprintln!(
+            "  slotswap: '{}' — RAM-warm, skipping disk (warm set fits --cache-ram)",
+            sid
+        );
+        shared.ram_ready.lock().unwrap().insert(sid.to_string());
+        return true;
+    }
 
     // The slot currently holds `prev`'s KV (a different session): snapshot it
     // before restoring `sid` overwrites the slot. `had_prev` only counts a
@@ -1100,6 +1206,10 @@ fn maybe_swap_slot(shared: &Shared, model: &ModelConfig, sid: &str, port: u16) {
     if snapshot.exists() && (slot_empty || had_prev) {
         slot_save_restore(port, "restore", &format!("{}.bin", stem));
     }
+
+    // KV is now loaded into this backend: it may be served from RAM next time.
+    shared.ram_ready.lock().unwrap().insert(sid.to_string());
+    false
 }
 
 /// Snapshot the current slot occupant's KV before the backend is killed (idle
@@ -1142,23 +1252,50 @@ fn prune_slots(shared: &Shared) {
             continue;
         };
 
-        // 1) Age-based: delete any *.bin older than the retention window.
+        // 1) Age-based. A snapshot is `<stem>.bin` plus its optional
+        //    `<stem>.bin.ckpt` sidecar (context checkpoints): count and remove
+        //    them as ONE unit. A sidecar with no `.bin` can never be restored,
+        //    so drop it too. Matching on extension == "bin" alone silently
+        //    excluded every `.bin.ckpt` (extension "ckpt") from pruning, which
+        //    is how the directory grew past the cap without bound.
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("bin") {
+            let name = match path.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n.to_string(),
+                None => continue,
+            };
+            if !name.ends_with(".bin") && !name.ends_with(".bin.ckpt") {
                 continue;
             }
-            if let Ok(meta) = entry.metadata() {
-                if let Ok(modified) = meta.modified() {
-                    if let Ok(age) = SystemTime::now().duration_since(modified) {
-                        if age > retention {
-                            let size = meta.len();
-                            if fs::remove_file(&path).is_ok() {
-                                eprintln!("  slotsprune: removed {} ({:.1} MiB, age {:.0}d)", path.display(), size as f64 / 1048576.0, age.as_secs() as f64 / 86400.0);
-                                freed += size;
-                            }
-                        }
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(modified) = meta.modified() else { continue };
+            let Ok(age) = SystemTime::now().duration_since(modified) else { continue };
+
+            if let Some(bin_name) = name.strip_suffix(".ckpt") {
+                // Orphaned sidecar: only drop once it is not an in-flight write.
+                let bin = path.with_file_name(bin_name);
+                if !bin.exists() && age > Duration::from_secs(3600) {
+                    let size = meta.len();
+                    if fs::remove_file(&path).is_ok() {
+                        eprintln!("  slotsprune: removed orphan sidecar {} ({:.1} MiB)", path.display(), size as f64 / 1048576.0);
+                        freed += size;
                     }
+                }
+            } else if age > retention {
+                // `.bin`: remove it together with its sidecar.
+                let sidecar = path.with_extension("bin.ckpt");
+                let csize = sidecar.metadata().map(|m| m.len()).unwrap_or(0);
+                let mut removed = fs::remove_file(&path).is_ok();
+                if sidecar.exists() && fs::remove_file(&sidecar).is_ok() {
+                    removed = true;
+                }
+                if removed {
+                    let size = meta.len() + csize;
+                    eprintln!("  slotsprune: removed {} (+sidecar, {:.1} MiB total, age {:.0}d)", path.display(), size as f64 / 1048576.0, age.as_secs() as f64 / 86400.0);
+                    freed += size;
                 }
             }
         }
@@ -1167,10 +1304,14 @@ fn prune_slots(shared: &Shared) {
     // 2) Size-based: evict oldest first while the directory is over the cap.
     for &dir in &dirs {
         loop {
+            // Count `.bin` AND `.bin.ckpt`: the cap must reflect real disk use.
             let total: u64 = fs::read_dir(dir)
                 .map(|rd| {
                     rd.flatten()
-                        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("bin"))
+                        .filter(|e| {
+                            let n = e.file_name().to_string_lossy().to_string();
+                            n.ends_with(".bin") || n.ends_with(".bin.ckpt")
+                        })
                         .filter_map(|e| e.metadata().ok())
                         .map(|m| m.len())
                         .sum()
@@ -1182,7 +1323,7 @@ fn prune_slots(shared: &Shared) {
             let oldest = fs::read_dir(dir)
                 .map(|rd| {
                     rd.flatten()
-                        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("bin"))
+                        .filter(|e| e.file_name().to_string_lossy().ends_with(".bin"))
                         .filter_map(|e| e.metadata().ok().map(|m| (m.modified().ok(), m.len(), e.path())))
                         .min_by_key(|(mtime, _, _)| *mtime)
                 })
@@ -1191,9 +1332,16 @@ fn prune_slots(shared: &Shared) {
             let Some((_, size, path)) = oldest else {
                 break;
             };
-            if fs::remove_file(&path).is_ok() {
-                eprintln!("  slotsprune: evicted {} ({:.1} MiB, over cap)", path.display(), size as f64 / 1048576.0);
-                freed += size;
+            let sidecar = path.with_extension("bin.ckpt");
+            let csize = sidecar.metadata().map(|m| m.len()).unwrap_or(0);
+            let mut removed = fs::remove_file(&path).is_ok();
+            if sidecar.exists() && fs::remove_file(&sidecar).is_ok() {
+                removed = true;
+            }
+            if removed {
+                let total_size = size + csize;
+                eprintln!("  slotsprune: evicted {} (+sidecar, {:.1} MiB total, over cap)", path.display(), total_size as f64 / 1048576.0);
+                freed += total_size;
             } else {
                 break;
             }
@@ -1294,6 +1442,70 @@ impl<R: Read> Read for TrackingReader<R> {
 impl<R> Drop for TrackingReader<R> {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+/// Pass-through reader that watches the backend body for llama.cpp's reported
+/// cache hit count (`"cached_tokens":N`, OpenAI `usage.prompt_tokens_details`)
+/// and invokes `on_hit` once with the value. Read-only: bytes are forwarded
+/// unchanged. Used to verify that a skipped disk swap really hit the RAM cache.
+struct CacheHitReader<R> {
+    inner: R,
+    tail: Vec<u8>,
+    on_hit: Option<Box<dyn FnOnce(u64) + Send>>,
+}
+
+impl<R: Read> CacheHitReader<R> {
+    fn new(inner: R, on_hit: Box<dyn FnOnce(u64) + Send>) -> Self {
+        CacheHitReader {
+            inner,
+            tail: Vec::new(),
+            on_hit: Some(on_hit),
+        }
+    }
+}
+
+impl<R: Read> Read for CacheHitReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 || self.on_hit.is_none() {
+            return Ok(n);
+        }
+        self.tail.extend_from_slice(&buf[..n]);
+
+        const NEEDLE: &[u8] = b"\"cached_tokens\":";
+        // Only the newly appended bytes (plus a generous overlap for a needle
+        // split across reads) can hold a fresh occurrence: rescanning the whole
+        // window on every read would be O(stream^2).
+        let start = self.tail.len().saturating_sub(n + NEEDLE.len() + 24);
+        if let Some(rel) = self.tail[start..].windows(NEEDLE.len()).position(|w| w == NEEDLE) {
+            let pos = start + rel;
+            let mut i = pos + NEEDLE.len();
+            while i < self.tail.len() && self.tail[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let mut j = i;
+            while j < self.tail.len() && self.tail[j].is_ascii_digit() {
+                j += 1;
+            }
+            // Only accept a complete integer: the digit run must be terminated
+            // by a delimiter, not merely the end of what we have read so far.
+            if j > i && j < self.tail.len() {
+                if let Ok(s) = std::str::from_utf8(&self.tail[i..j]) {
+                    if let Ok(v) = s.parse::<u64>() {
+                        if let Some(f) = self.on_hit.take() {
+                            f(v);
+                        }
+                    }
+                }
+            }
+        }
+        // The usage block sits at the very end of the stream; bound the window.
+        if self.tail.len() > 64 * 1024 {
+            let drain = self.tail.len() - 1024;
+            self.tail.drain(..drain);
+        }
+        Ok(n)
     }
 }
 
@@ -1410,6 +1622,7 @@ fn forward_llm(
     canonical: &str,
     port: u16,
     session: Option<String>,
+    ram_skipped: bool,
 ) {
     let out_body = rewrite_body_model(&body, canonical);
 
@@ -1506,6 +1719,37 @@ fn forward_llm(
                 Box::new(KeepAliveReader::new(reader, Box::new(decr)))
             } else {
                 Box::new(TrackingReader::new(reader, Box::new(decr)))
+            };
+            // Watch the response for the backend's reported cache hit
+            // (`usage.prompt_tokens_details.cached_tokens`). If a skipped disk
+            // swap turns out to have re-prefilled (`cached_tokens == 0`),
+            // remember the session so the next request uses the disk guarantee;
+            // a later hit clears it. Always wrapped so recovery is observed even
+            // while a session is on the forced-disk path.
+            let body_reader: Box<dyn Read + Send> = match &session {
+                Some(s) => {
+                    let sh = Arc::clone(&shared);
+                    let s = s.clone();
+                    Box::new(CacheHitReader::new(
+                        body_reader,
+                        Box::new(move |cached: u64| {
+                            if cached > 0 {
+                                if sh.ram_miss.lock().unwrap().remove(&s) {
+                                    eprintln!(
+                                        "  ramcheck: '{}' — RAM hit restored (cached={}), disk swap stays off",
+                                        s, cached
+                                    );
+                                }
+                            } else if ram_skipped && sh.ram_miss.lock().unwrap().insert(s.clone()) {
+                                eprintln!(
+                                    "  ramcheck: '{}' — RAM skip caused a full re-prefill, disk swap forced next time",
+                                    s
+                                );
+                            }
+                        }),
+                    ))
+                }
+                None => body_reader,
             };
             let response = Response::new(
                 StatusCode(status as u16),
@@ -1785,9 +2029,10 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
 
     match decision {
         Decision::Serve(port) => {
-            if let Some(ref sid) = sid {
-                maybe_swap_slot(&shared, &model, sid, port);
-            }
+            let ram_skipped = match sid.as_deref() {
+                Some(s) => maybe_swap_slot(&shared, &model, s, port),
+                None => false,
+            };
             forward_llm(
                 Arc::clone(&shared),
                 request,
@@ -1797,6 +2042,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                 &canonical,
                 port,
                 sid.clone(),
+                ram_skipped,
             );
         }
         Decision::Load => {
@@ -1819,9 +2065,10 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
             let hold = Duration::from_millis(model.hold_ms);
             match wait_loaded(&shared, &key, model.port, hold) {
                 Ok(port) => {
-                    if let Some(ref sid) = sid {
-                        maybe_swap_slot(&shared, &model, sid, port);
-                    }
+                    let ram_skipped = match sid.as_deref() {
+                        Some(s) => maybe_swap_slot(&shared, &model, s, port),
+                        None => false,
+                    };
                     forward_llm(
                         Arc::clone(&shared),
                         request,
@@ -1831,6 +2078,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                         &canonical,
                         port,
                         sid.clone(),
+                        ram_skipped,
                     );
                 }
                 Err(e) => {
@@ -1875,9 +2123,10 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                 let hold = Duration::from_millis(model.hold_ms);
                 match wait_loaded(&shared, &key, model.port, hold) {
                     Ok(port) => {
-                        if let Some(ref sid) = sid {
-                            maybe_swap_slot(&shared, &model, sid, port);
-                        }
+                        let ram_skipped = match sid.as_deref() {
+                            Some(s) => maybe_swap_slot(&shared, &model, s, port),
+                            None => false,
+                        };
                         forward_llm(
                             Arc::clone(&shared),
                             request,
@@ -1887,6 +2136,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                             &canonical,
                             port,
                             sid.clone(),
+                            ram_skipped,
                         );
                     }
                     Err(e) => {
@@ -1972,6 +2222,8 @@ fn main() {
         sched: Mutex::new(SchedState::default()),
         sched_cv: Condvar::new(),
         slot_swap: Mutex::new(SlotSwap::default()),
+        ram_ready: Mutex::new(HashSet::new()),
+        ram_miss: Mutex::new(HashSet::new()),
     });
 
     // Reconcile backends from a previous proxy instance: adopt healthy ones so
