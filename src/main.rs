@@ -830,9 +830,15 @@ fn loader_main(shared: Arc<Shared>) {
             Ok((child.id() as i32, port))
         }) {
             Ok((pid, port)) => {
+                // Multi-slot models: bring back the persisted per-slot snapshots
+                // BEFORE marking the backend ready, so no request can race the
+                // restore and take a full re-prefill.
+                if model.max_concurrent > 1 {
+                    restore_all_slots(&model, port, &key);
+                }
                 let mut s = shared.slot.lock().unwrap();
                 s.active = Some(ActiveModel {
-                    key,
+                    key: key.clone(),
                     pid,
                     port,
                     last_request: Instant::now(),
@@ -898,7 +904,11 @@ fn idle_main(shared: Arc<Shared>) {
                 // Snapshot the current slot occupant before the KV dies, so a
                 // later reload can restore the session from disk.
                 if let Some(model) = shared.config.models.get(&a.key) {
-                    save_current_slot(&shared, model, a.port);
+                    if model.max_concurrent > 1 {
+                        save_all_slots(model, a.port, &a.key);
+                    } else {
+                        save_current_slot(&shared, model, a.port);
+                    }
                 }
                 kill_process_group(a.pid);
                 let _ = Command::new("nvidia-smi")
@@ -1120,7 +1130,12 @@ fn ram_holds_warm_set(shared: &Shared, model: &ModelConfig) -> bool {
 /// proxy holds the serial lock, so the backend slot is idle (previous stream
 /// completed). Returns true on a 2xx.
 fn slot_save_restore(port: u16, action: &str, filename: &str) -> bool {
-    let url = format!("http://127.0.0.1:{}/slots/0?action={}", port, action);
+    slot_save_restore_id(port, 0, action, filename)
+}
+
+/// Like [`slot_save_restore`] but targets a specific llama-server slot id.
+fn slot_save_restore_id(port: u16, slot_id: usize, action: &str, filename: &str) -> bool {
+    let url = format!("http://127.0.0.1:{}/slots/{}?action={}", port, slot_id, action);
     let body = json!({ "filename": filename }).to_string();
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
@@ -1139,6 +1154,39 @@ fn slot_save_restore(port: u16, action: &str, filename: &str) -> bool {
             eprintln!("  slot{}: '{}' failed: {}", action, filename, e);
             false
         }
+    }
+}
+
+/// Persist every slot of a multi-slot (`max_concurrent > 1`) model to
+/// `<slot_save_path>/<model>_slot<N>.bin`. Called before an idle unload so the
+/// whole resident rotation survives the process being killed (freeing VRAM and
+/// RAM), and can be restored on the next load. Best-effort; empty slots save 0
+/// tokens. Uses per-slot (not per-session) names because llama.cpp routes a
+/// returning session to a slot by longest-common-prefix.
+fn save_all_slots(model: &ModelConfig, port: u16, key: &str) {
+    let Some(dir) = &model.slot_save_path else {
+        return;
+    };
+    if !Path::new(dir).is_dir() {
+        return;
+    }
+    for slot_id in 0..model.max_concurrent.max(1) {
+        let fname = format!("{}_slot{}.bin", slot_stem(key), slot_id);
+        slot_save_restore_id(port, slot_id, "save", &fname);
+    }
+}
+
+/// Restore persisted per-slot snapshots into their slots after a cold load.
+fn restore_all_slots(model: &ModelConfig, port: u16, key: &str) {
+    let Some(dir) = &model.slot_save_path else {
+        return;
+    };
+    for slot_id in 0..model.max_concurrent.max(1) {
+        let fname = format!("{}_slot{}.bin", slot_stem(key), slot_id);
+        if !Path::new(dir).join(&fname).exists() {
+            continue;
+        }
+        slot_save_restore_id(port, slot_id, "restore", &fname);
     }
 }
 
