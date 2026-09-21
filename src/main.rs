@@ -257,8 +257,9 @@ fn resolve_model_key(config: &AppConfig, model: &str) -> Result<String, String> 
 /// vLLM validates `model` against `--served-model-name` and 404s on the client
 /// keys (e.g. `Gamer/qwen3.6mtp`), so the router is the only place that knows
 /// the mapping. Also drop empty `tools: []` arrays (headroom injects them and
-/// vLLM rejects them with a 400).
-fn rewrite_body_model(body: &[u8], canonical: &str) -> Vec<u8> {
+/// vLLM rejects them with a 400). For multi-slot models, `slot` pins the request
+/// to a fixed llama-server slot via `id_slot`.
+fn rewrite_body_model(body: &[u8], canonical: &str, slot: Option<usize>) -> Vec<u8> {
     if body.is_empty() {
         return body.to_vec();
     }
@@ -269,6 +270,9 @@ fn rewrite_body_model(body: &[u8], canonical: &str) -> Vec<u8> {
                     "model".to_string(),
                     Value::String(canonical.to_string()),
                 );
+                if let Some(s) = slot {
+                    obj.insert("id_slot".to_string(), Value::from(s as u64));
+                }
                 if obj
                     .get("tools")
                     .map(|t| t.is_array() && t.as_array().map_or(false, |a| a.is_empty()))
@@ -281,6 +285,29 @@ fn rewrite_body_model(body: &[u8], canonical: &str) -> Vec<u8> {
         }
         Err(_) => body.to_vec(),
     }
+}
+
+/// Pin a session to a stable slot for multi-slot (`max_concurrent > 1`) models:
+/// pick the least-loaded slot on first sight, then keep it. Returns None for
+/// serial models or requests without a session id.
+fn assign_slot(shared: &Shared, model: &ModelConfig, sid: &str) -> Option<usize> {
+    let n = model.max_concurrent;
+    if n <= 1 || sid.is_empty() {
+        return None;
+    }
+    let mut m = shared.session_slots.lock().unwrap();
+    if let Some(&s) = m.get(sid) {
+        return Some(s);
+    }
+    let mut counts = vec![0usize; n];
+    for &v in m.values() {
+        if v < n {
+            counts[v] += 1;
+        }
+    }
+    let slot = (0..n).min_by_key(|&i| counts[i]).unwrap_or(0);
+    m.insert(sid.to_string(), slot);
+    Some(slot)
 }
 
 fn load_config() -> AppConfig {
@@ -413,6 +440,13 @@ struct Shared {
     /// (`cached_tokens == 0`). They always get the disk guarantee again until a
     /// later request shows a RAM hit.
     ram_miss: Mutex<HashSet<String>>,
+    /// For multi-slot (`max_concurrent > 1`) models: stable session id -> slot id
+    /// pinning. llama.cpp otherwise routes by longest-common-prefix, so sessions
+    /// that share a long system prompt collapse onto ONE slot, overwrite each
+    /// other and serialize. Pinning keeps each session in its own warm slot.
+    /// Persists across idle unload so a returning session lands on the slot whose
+    /// KV was restored from disk.
+    session_slots: Mutex<HashMap<String, usize>>,
 }
 
 /// RAII guard that returns a llamacpp concurrency permit on drop. Held for the
@@ -1672,7 +1706,10 @@ fn forward_llm(
     session: Option<String>,
     ram_skipped: bool,
 ) {
-    let out_body = rewrite_body_model(&body, canonical);
+    let slot = session
+        .as_deref()
+        .and_then(|sid| shared.config.models.get(key).and_then(|m| assign_slot(&shared, m, sid)));
+    let out_body = rewrite_body_model(&body, canonical, slot);
 
     let mut headers: Vec<(String, String)> = Vec::new();
     for h in request.headers() {
@@ -2272,6 +2309,7 @@ fn main() {
         slot_swap: Mutex::new(SlotSwap::default()),
         ram_ready: Mutex::new(HashSet::new()),
         ram_miss: Mutex::new(HashSet::new()),
+        session_slots: Mutex::new(HashMap::new()),
     });
 
     // Reconcile backends from a previous proxy instance: adopt healthy ones so
