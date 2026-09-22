@@ -259,12 +259,18 @@ fn resolve_model_key(config: &AppConfig, model: &str) -> Result<String, String> 
 /// the mapping. Also drop empty `tools: []` arrays (headroom injects them and
 /// vLLM rejects them with a 400). For multi-slot models, `slot` pins the request
 /// to a fixed llama-server slot via `id_slot`.
-fn rewrite_body_model(body: &[u8], canonical: &str, slot: Option<usize>) -> Vec<u8> {
+///
+/// Returns `(rewritten_body, pin_applied)`. `pin_applied` is true only when a
+/// non-`None` `slot` was actually written into the body; a body that cannot be
+/// parsed (or serialized) as a JSON object silently loses the pin, which the
+/// caller logs so a dropped pin is observable rather than invisible.
+fn rewrite_body_model(body: &[u8], canonical: &str, slot: Option<usize>) -> (Vec<u8>, bool) {
     if body.is_empty() {
-        return body.to_vec();
+        return (body.to_vec(), false);
     }
     match serde_json::from_slice::<Value>(body) {
         Ok(mut v) => {
+            let mut pinned = false;
             if let Some(obj) = v.as_object_mut() {
                 obj.insert(
                     "model".to_string(),
@@ -272,6 +278,7 @@ fn rewrite_body_model(body: &[u8], canonical: &str, slot: Option<usize>) -> Vec<
                 );
                 if let Some(s) = slot {
                     obj.insert("id_slot".to_string(), Value::from(s as u64));
+                    pinned = true;
                 }
                 if obj
                     .get("tools")
@@ -281,9 +288,12 @@ fn rewrite_body_model(body: &[u8], canonical: &str, slot: Option<usize>) -> Vec<
                     obj.remove("tools");
                 }
             }
-            serde_json::to_vec(&v).unwrap_or_else(|_| body.to_vec())
+            match serde_json::to_vec(&v) {
+                Ok(out) => (out, pinned),
+                Err(_) => (body.to_vec(), false),
+            }
         }
-        Err(_) => body.to_vec(),
+        Err(_) => (body.to_vec(), false),
     }
 }
 
@@ -296,17 +306,27 @@ fn assign_slot(shared: &Shared, model: &ModelConfig, sid: &str) -> Option<usize>
         return None;
     }
     let mut m = shared.session_slots.lock().unwrap();
-    if let Some(&s) = m.get(sid) {
-        return Some(s);
+    if let Some(&(s, _)) = m.get(sid) {
+        if s < n {
+            m.insert(sid.to_string(), (s, Instant::now()));
+            return Some(s);
+        }
+        // Stale index from a previously-loaded model: drop it and reassign.
+        m.remove(sid);
     }
+    // Load balancing must reflect *live* sessions only: a stale map (from a
+    // previous backend) would otherwise skew every assignment. Prune anything
+    // that has not been touched within the idle timeout.
+    let cutoff = Instant::now() - Duration::from_secs(shared.config.idle_timeout_secs);
+    m.retain(|_, (_, t)| *t > cutoff);
     let mut counts = vec![0usize; n];
-    for &v in m.values() {
+    for &(v, _) in m.values() {
         if v < n {
             counts[v] += 1;
         }
     }
     let slot = (0..n).min_by_key(|&i| counts[i]).unwrap_or(0);
-    m.insert(sid.to_string(), slot);
+    m.insert(sid.to_string(), (slot, Instant::now()));
     Some(slot)
 }
 
@@ -440,13 +460,13 @@ struct Shared {
     /// (`cached_tokens == 0`). They always get the disk guarantee again until a
     /// later request shows a RAM hit.
     ram_miss: Mutex<HashSet<String>>,
-    /// For multi-slot (`max_concurrent > 1`) models: stable session id -> slot id
-    /// pinning. llama.cpp otherwise routes by longest-common-prefix, so sessions
-    /// that share a long system prompt collapse onto ONE slot, overwrite each
-    /// other and serialize. Pinning keeps each session in its own warm slot.
-    /// Persists across idle unload so a returning session lands on the slot whose
-    /// KV was restored from disk.
-    session_slots: Mutex<HashMap<String, usize>>,
+    /// For multi-slot (`max_concurrent > 1`) models: stable session id -> (slot,
+    /// last-touched) pinning. llama.cpp otherwise routes by longest-common-prefix,
+    /// so sessions that share a long system prompt collapse onto ONE slot,
+    /// overwrite each other and serialize. Pinning keeps each session in its own
+    /// warm slot. Cleared on every backend teardown (the KV is gone with the
+    /// process); a stale index is bounds-checked and dropped in `assign_slot`.
+    session_slots: Mutex<HashMap<String, (usize, Instant)>>,
 }
 
 /// RAII guard that returns a llamacpp concurrency permit on drop. Held for the
@@ -853,6 +873,11 @@ fn loader_main(shared: Arc<Shared>) {
                 kill_process_group(a.pid);
             }
         }
+        // The KV cache dies with the process: drop per-session slot pins so a
+        // returning session is not pinned to an index now holding another
+        // session's (restored) KV. llama.cpp's token-verified LCP routing
+        // re-establishes reuse on reload.
+        shared.session_slots.lock().unwrap().clear();
         let _ = Command::new("nvidia-smi")
             .args(["--query-gpu=memory.used", "--format=csv,noheader"])
             .output();
@@ -962,6 +987,10 @@ fn idle_main(shared: Arc<Shared>) {
             // Next load spawns an empty slot.
             *shared.slot_swap.lock().unwrap() = SlotSwap::default();
             shared.ram_ready.lock().unwrap().clear();
+            // The KV is gone with the process: pins are meaningless, and
+            // `restore_all_slots` reloads per-slot files by index, so a stale
+            // pin could point a session at another session's restored KV.
+            shared.session_slots.lock().unwrap().clear();
         }
     }
 }
@@ -1709,7 +1738,15 @@ fn forward_llm(
     let slot = session
         .as_deref()
         .and_then(|sid| shared.config.models.get(key).and_then(|m| assign_slot(&shared, m, sid)));
-    let out_body = rewrite_body_model(&body, canonical, slot);
+    let (out_body, pin_applied) = rewrite_body_model(&body, canonical, slot);
+    if slot.is_some() && !pin_applied {
+        if let Some(sid) = session.as_deref() {
+            eprintln!(
+                "  warn: dropped id_slot pin for session '{}' (body not parseable)",
+                sid
+            );
+        }
+    }
 
     let mut headers: Vec<(String, String)> = Vec::new();
     for h in request.headers() {
@@ -2439,6 +2476,54 @@ mod tests {
         serde_json::from_str(data).unwrap()
     }
 
+    fn multislot_config() -> AppConfig {
+        let data = r#"{
+          "default_model": "bonsai",
+          "idle_timeout_secs": 1800,
+          "models": {
+            "bonsai": {
+              "name": "Bonsai-2-27B-MTP",
+              "engine": "llamacpp",
+              "port": 8082,
+              "model_path": "/m/bonsai.gguf",
+              "ctx_size": 400000,
+              "max_concurrent": 2
+            }
+          }
+        }"#;
+        serde_json::from_str(data).unwrap()
+    }
+
+    fn test_shared(config: AppConfig) -> Arc<Shared> {
+        let max_concurrent = config
+            .models
+            .values()
+            .map(|m| m.max_concurrent.max(1))
+            .max()
+            .unwrap_or(1);
+        Arc::new(Shared {
+            config,
+            slot: Mutex::new(SlotState {
+                active: None,
+                in_flight: 0,
+                loading: false,
+                target: None,
+                last_error: None,
+            }),
+            loader_req: Mutex::new(None),
+            loader_cv: Condvar::new(),
+            loaded_cv: Condvar::new(),
+            llamacpp_lock: Mutex::new(()),
+            llamacpp_sem: Mutex::new(max_concurrent),
+            sched: Mutex::new(SchedState::default()),
+            sched_cv: Condvar::new(),
+            slot_swap: Mutex::new(SlotSwap::default()),
+            ram_ready: Mutex::new(HashSet::new()),
+            ram_miss: Mutex::new(HashSet::new()),
+            session_slots: Mutex::new(HashMap::new()),
+        })
+    }
+
     #[test]
     fn resolves_key_display_name_and_alias() {
         let c = test_config();
@@ -2455,7 +2540,7 @@ mod tests {
     #[test]
     fn rewrites_model_field_to_canonical_name() {
         let body = br#"{"model":"Gamer/qwen3.6mtp","messages":[{"role":"user","content":"hi"}]}"#;
-        let out = rewrite_body_model(body, "Qwen3.6-27B-MTP");
+        let (out, _) = rewrite_body_model(body, "Qwen3.6-27B-MTP", None);
         let v: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["model"], "Qwen3.6-27B-MTP");
         assert_eq!(v["messages"][0]["content"], "hi");
@@ -2464,12 +2549,12 @@ mod tests {
     #[test]
     fn drops_empty_tools_array() {
         let body = br#"{"model":"qwen","tools":[],"messages":[{"role":"user","content":"hi"}]}"#;
-        let out = rewrite_body_model(body, "Qwen3.6-27B-MTP");
+        let (out, _) = rewrite_body_model(body, "Qwen3.6-27B-MTP", None);
         let v: Value = serde_json::from_slice(&out).unwrap();
         assert!(v.get("tools").is_none());
         // non-empty tools are preserved
         let body2 = br#"{"model":"qwen","tools":[{"type":"function"}],"messages":[]}"#;
-        let out2 = rewrite_body_model(body2, "Qwen3.6-27B-MTP");
+        let (out2, _) = rewrite_body_model(body2, "Qwen3.6-27B-MTP", None);
         let v2: Value = serde_json::from_slice(&out2).unwrap();
         assert_eq!(v2["tools"].as_array().map(|a| a.len()), Some(1));
     }
@@ -2477,7 +2562,7 @@ mod tests {
     #[test]
     fn rewrite_adds_model_when_absent() {
         let body = br#"{"messages":[]}"#;
-        let out = rewrite_body_model(body, "Qwen3.6-27B-MTP");
+        let (out, _) = rewrite_body_model(body, "Qwen3.6-27B-MTP", None);
         let v: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["model"], "Qwen3.6-27B-MTP");
     }
@@ -2485,7 +2570,67 @@ mod tests {
     #[test]
     fn rewrite_leaves_non_json_untouched() {
         let body = b"not json";
-        assert_eq!(rewrite_body_model(body, "X"), body.to_vec());
+        assert_eq!(rewrite_body_model(body, "X", None).0, body.to_vec());
+    }
+
+    #[test]
+    fn rewrite_reports_pin_application() {
+        // Parseable object: pin written and reported.
+        let body = br#"{"model":"qwen","messages":[]}"#;
+        let (out, pinned) = rewrite_body_model(body, "X", Some(1));
+        assert!(pinned);
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["id_slot"], 1);
+        // No slot requested: nothing to report.
+        assert!(!rewrite_body_model(body, "X", None).1);
+        // Non-object JSON drops the pin (the caller logs the warning).
+        let arr = br#"[1,2,3]"#;
+        let (out, pinned) = rewrite_body_model(arr, "X", Some(1));
+        assert!(!pinned);
+        assert_eq!(out, arr.to_vec());
+        // Non-JSON body drops the pin too.
+        assert!(!rewrite_body_model(b"not json", "X", Some(1)).1);
+    }
+
+    #[test]
+    fn assign_slot_bounds_and_balances_live_sessions() {
+        let shared = test_shared(multislot_config());
+        let model = shared.config.models.get("bonsai").unwrap();
+
+        // More distinct sessions than slots: every returned slot is in range.
+        for i in 0..5 {
+            let s = assign_slot(&shared, model, &format!("s{}", i)).unwrap();
+            assert!(s < model.max_concurrent, "slot {} out of range", s);
+        }
+
+        // Age every pin past the idle timeout so the next assignments start from
+        // a clean (pruned) map.
+        let old = Instant::now() - Duration::from_secs(shared.config.idle_timeout_secs + 1);
+        for v in shared.session_slots.lock().unwrap().values_mut() {
+            v.1 = old;
+        }
+
+        // Two concurrently-live distinct sessions get distinct slots.
+        let a = assign_slot(&shared, model, "live-a").unwrap();
+        let b = assign_slot(&shared, model, "live-b").unwrap();
+        assert_ne!(a, b, "two live sessions must not share a slot");
+        assert!(a < model.max_concurrent && b < model.max_concurrent);
+
+        // A stale out-of-range cached index is dropped and reassigned in range.
+        shared
+            .session_slots
+            .lock()
+            .unwrap()
+            .insert("stale".to_string(), (99, Instant::now()));
+        let s = assign_slot(&shared, model, "stale").unwrap();
+        assert!(s < model.max_concurrent, "stale index not corrected: {}", s);
+
+        // An in-range cached pin is reused (warm slot) and its timestamp is
+        // refreshed, so it is not pruned as stale.
+        assert_eq!(assign_slot(&shared, model, "live-a").unwrap(), a);
+        let cutoff = Instant::now() - Duration::from_secs(shared.config.idle_timeout_secs);
+        let m = shared.session_slots.lock().unwrap();
+        assert!(m.get("live-a").map(|(_, t)| *t > cutoff).unwrap_or(false));
     }
 
     #[test]
