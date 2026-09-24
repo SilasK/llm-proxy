@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -297,37 +297,94 @@ fn rewrite_body_model(body: &[u8], canonical: &str, slot: Option<usize>) -> (Vec
     }
 }
 
-/// Pin a session to a stable slot for multi-slot (`max_concurrent > 1`) models:
-/// pick the least-loaded slot on first sight, then keep it. Returns None for
-/// serial models or requests without a session id.
-fn assign_slot(shared: &Shared, model: &ModelConfig, sid: &str) -> Option<usize> {
+/// Atomically claim one of the N physical slot gates of a multi-slot
+/// (`max_concurrent > 1`) model, and point the session's pin at the claimed
+/// slot. Returns None when every slot is already busy.
+///
+/// This is the *only* concurrency limiter for multi-slot models. There is no
+/// separate permit counter: a request holds exactly one slot gate from the
+/// moment it is admitted until its stream completes, so the number of in-flight
+/// requests can never exceed the number of slots, and no request can block on a
+/// slot while occupying a concurrency slot (the old bug that let one busy slot
+/// starve the others). The session's pin is only a preference — if its pinned
+/// slot is busy it is re-pointed at whatever slot is actually free.
+fn try_claim_slot(shared: &Shared, model: &ModelConfig, sid: Option<&str>) -> Option<usize> {
     let n = model.max_concurrent;
-    if n <= 1 || sid.is_empty() {
+    if n == 0 {
         return None;
     }
-    let mut m = shared.session_slots.lock().unwrap();
-    if let Some(&(s, _)) = m.get(sid) {
-        if s < n {
-            m.insert(sid.to_string(), (s, Instant::now()));
-            return Some(s);
-        }
-        // Stale index from a previously-loaded model: drop it and reassign.
-        m.remove(sid);
+    let pinned = sid.and_then(|s| {
+        shared
+            .session_slots
+            .lock()
+            .unwrap()
+            .get(s)
+            .map(|&(slot, _)| slot)
+            .filter(|&slot| slot < n)
+    });
+    let mut busy = shared.slot_busy.lock().unwrap();
+    // Prefer the session's existing slot when it is free, else the first free
+    // slot. Re-pointing the pin means two live sessions can never be pinned to
+    // the same busy slot while another slot sits idle.
+    let slot = pinned
+        .into_iter()
+        .chain((0..n).filter(|&i| Some(i) != pinned))
+        .find(|&i| !busy.get(i).copied().unwrap_or(true))?;
+    if let Some(x) = busy.get_mut(slot) {
+        *x = true;
     }
-    // Load balancing must reflect *live* sessions only: a stale map (from a
-    // previous backend) would otherwise skew every assignment. Prune anything
-    // that has not been touched within the idle timeout.
-    let cutoff = Instant::now() - Duration::from_secs(shared.config.idle_timeout_secs);
-    m.retain(|_, (_, t)| *t > cutoff);
-    let mut counts = vec![0usize; n];
-    for &(v, _) in m.values() {
-        if v < n {
-            counts[v] += 1;
-        }
+    drop(busy);
+    if let Some(s) = sid {
+        shared
+            .session_slots
+            .lock()
+            .unwrap()
+            .insert(s.to_string(), (slot, Instant::now()));
     }
-    let slot = (0..n).min_by_key(|&i| counts[i]).unwrap_or(0);
-    m.insert(sid.to_string(), (slot, Instant::now()));
     Some(slot)
+}
+
+/// Multi-slot admission: claim a free slot, holding the request server-side
+/// (up to `sched_hold_ms`) until one frees. Returns None on timeout so the
+/// caller can send a single retryable 503. Holding rather than 503-ing each
+/// arrival keeps clients with a small retry budget alive, and unlike the old
+/// permit counter a held request consumes no slot while it waits.
+fn admit_multi_slot(shared: &Shared, model: &ModelConfig, sid: Option<&str>) -> Option<usize> {
+    if let Some(slot) = try_claim_slot(shared, model, sid) {
+        return Some(slot);
+    }
+    let cap = Duration::from_millis(shared.config.sched_hold_ms);
+    let start = Instant::now();
+    loop {
+        let remaining = cap.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return None;
+        }
+        // Wake on every release; the 250ms cap covers any missed notification.
+        let wait = remaining.min(Duration::from_millis(250));
+        let guard = shared.slot_busy.lock().unwrap();
+        let _ = shared.slot_busy_cv.wait_timeout(guard, wait).unwrap();
+        if let Some(slot) = try_claim_slot(shared, model, sid) {
+            return Some(slot);
+        }
+    }
+}
+
+/// RAII guard for a claimed slot. Releases the gate — and marks the session's
+/// KV dirty so the next eviction writes it out — on every exit path, including
+/// errors before the request is ever forwarded.
+struct SlotClaim {
+    shared: Arc<Shared>,
+    slot: usize,
+    sid: Option<String>,
+}
+impl Drop for SlotClaim {
+    fn drop(&mut self) {
+        if let Some(ref s) = self.sid {
+            mark_slot_complete(&self.shared, s, self.slot);
+        }
+        slot_gate_release(&self.shared, self.slot);
+    }
 }
 
 fn load_config() -> AppConfig {
@@ -431,6 +488,20 @@ impl Default for SlotSwap {
     }
 }
 
+/// Per-slot persistence state for multi-slot (`max_concurrent > 1`) models.
+/// `owner` is the session whose KV we last put in the slot; `dirty` marks that a
+/// turn has completed since the slot's state was last written to disk (so an
+/// eviction can skip a redundant save); `empty` is true only right after a fresh
+/// spawn/kill, when the slot contents are known to be nothing. On adoption the
+/// contents are unknown, so `empty = false` and the slot is never blindly
+/// restored-over or attributed.
+#[derive(Clone, Debug)]
+struct SlotOcc {
+    owner: Option<String>,
+    dirty: bool,
+    empty: bool,
+}
+
 struct Shared {
     config: AppConfig,
     slot: Mutex<SlotState>,
@@ -441,9 +512,10 @@ struct Shared {
     loaded_cv: Condvar,
     // llamacpp-engine concurrency. Serial fallback (max_concurrent <= 1) uses a
     // mutex (exact v1 semantics); models with `-np N` opt in via `max_concurrent`
-    // and draw from the permit counter so N sessions run simultaneously.
+    // and are admitted by claiming one of the N physical slot gates (see
+    // `slot_busy`), so the number of in-flight requests can never exceed the
+    // number of slots.
     llamacpp_lock: Mutex<()>,
-    llamacpp_sem: Mutex<usize>,
     sched: Mutex<SchedState>,
     // Woken when scheduler state changes (admissions, evictions, stream
     // completions) so a held outsider re-checks for a free warm spot.
@@ -464,20 +536,21 @@ struct Shared {
     /// last-touched) pinning. llama.cpp otherwise routes by longest-common-prefix,
     /// so sessions that share a long system prompt collapse onto ONE slot,
     /// overwrite each other and serialize. Pinning keeps each session in its own
-    /// warm slot. Cleared on every backend teardown (the KV is gone with the
-    /// process); a stale index is bounds-checked and dropped in `assign_slot`.
+    /// warm slot. A session's pin is only a *preference*: when its slot is busy
+    /// and another is free the pin is re-pointed (see `try_claim_slot`), so two
+    /// live sessions never contend for one slot while another sits idle. Cleared
+    /// on every backend teardown (the KV is gone with the process).
     session_slots: Mutex<HashMap<String, (usize, Instant)>>,
-}
-
-/// RAII guard that returns a llamacpp concurrency permit on drop. Held for the
-/// whole request so a second session can run while the first is mid-stream.
-struct LlamaPermit {
-    shared: Arc<Shared>,
-}
-impl Drop for LlamaPermit {
-    fn drop(&mut self) {
-        *self.shared.llamacpp_sem.lock().unwrap() += 1;
-    }
+    /// Per-slot owner/dirty state for multi-slot persistence (see [`SlotOcc`]).
+    slot_occ: Mutex<Vec<SlotOcc>>,
+    /// Per-slot forward gate: a request holds `slot_busy[n]` from just before its
+    /// save/restore swap until its stream completes, so a swap always runs
+    /// against an idle slot and two sessions never mutate one slot at once.
+    slot_busy: Mutex<Vec<bool>>,
+    slot_busy_cv: Condvar,
+    /// Raw request/response capture (`LLM_PROXY_CAPTURE_DIR`); None = disabled.
+    capture_dir: Option<String>,
+    capture_max_bytes: u64,
 }
 
 enum Decision {
@@ -596,6 +669,10 @@ fn reconcile_backends(shared: &Shared) {
                         owner: None,
                         empty: false,
                     };
+                    // Adopted backend: slot contents are unknown (possibly warm)
+                    // for multi-slot models too, so mark them not-empty and never
+                    // restore over them.
+                    reset_slot_state(&shared, false);
                     // Adopted backend: we don't know which sessions its RAM
                     // prompt cache still holds, so require a disk restore until
                     // each session has been served once under this process.
@@ -870,6 +947,13 @@ fn loader_main(shared: Arc<Shared>) {
             let mut s = shared.slot.lock().unwrap();
             if let Some(a) = s.active.take() {
                 eprintln!("loader: killing {} (pid {})", a.key, a.pid);
+                // Persist the resident multi-slot rotation before the KV dies,
+                // so a switch back restores each session's own context.
+                if let Some(model) = shared.config.models.get(&a.key) {
+                    if model.max_concurrent > 1 {
+                        save_all_slots(&shared, model, a.port);
+                    }
+                }
                 kill_process_group(a.pid);
             }
         }
@@ -878,6 +962,7 @@ fn loader_main(shared: Arc<Shared>) {
         // session's (restored) KV. llama.cpp's token-verified LCP routing
         // re-establishes reuse on reload.
         shared.session_slots.lock().unwrap().clear();
+        reset_slot_state(&shared, true);
         let _ = Command::new("nvidia-smi")
             .args(["--query-gpu=memory.used", "--format=csv,noheader"])
             .output();
@@ -889,12 +974,10 @@ fn loader_main(shared: Arc<Shared>) {
             Ok((child.id() as i32, port))
         }) {
             Ok((pid, port)) => {
-                // Multi-slot models: bring back the persisted per-slot snapshots
-                // BEFORE marking the backend ready, so no request can race the
-                // restore and take a full re-prefill.
-                if model.max_concurrent > 1 {
-                    restore_all_slots(&model, port, &key);
-                }
+                // Multi-slot snapshots are per session (`<sid>.bin`) and restored
+                // lazily the first time each session returns (see
+                // `maybe_swap_slot_multi`), so there is nothing to restore
+                // eagerly here and no restore/re-prefill race to avoid.
                 let mut s = shared.slot.lock().unwrap();
                 s.active = Some(ActiveModel {
                     key: key.clone(),
@@ -905,8 +988,9 @@ fn loader_main(shared: Arc<Shared>) {
                 s.loading = false;
                 s.target = None;
                 drop(s);
-                // Fresh llama-server: its slot is empty.
+                // Fresh llama-server: its slots are empty.
                 *shared.slot_swap.lock().unwrap() = SlotSwap::default();
+                reset_slot_state(&shared, true);
                 shared.ram_ready.lock().unwrap().clear();
                 shared.loaded_cv.notify_all();
                 eprintln!(
@@ -944,6 +1028,12 @@ fn idle_main(shared: Arc<Shared>) {
         if prune_counter % 240 == 0 {
             prune_slots(&shared);
         }
+        // Cap the raw capture dir every ~30 min when capture is enabled.
+        if prune_counter % 60 == 0 {
+            if let Some(dir) = shared.capture_dir.as_deref() {
+                prune_capture(dir, shared.capture_max_bytes);
+            }
+        }
         let mut s = shared.slot.lock().unwrap();
         if s.loading {
             continue;
@@ -964,7 +1054,7 @@ fn idle_main(shared: Arc<Shared>) {
                 // later reload can restore the session from disk.
                 if let Some(model) = shared.config.models.get(&a.key) {
                     if model.max_concurrent > 1 {
-                        save_all_slots(model, a.port, &a.key);
+                        save_all_slots(&shared, model, a.port);
                     } else {
                         save_current_slot(&shared, model, a.port);
                     }
@@ -986,10 +1076,10 @@ fn idle_main(shared: Arc<Shared>) {
             drop(sc);
             // Next load spawns an empty slot.
             *shared.slot_swap.lock().unwrap() = SlotSwap::default();
+            reset_slot_state(&shared, true);
             shared.ram_ready.lock().unwrap().clear();
-            // The KV is gone with the process: pins are meaningless, and
-            // `restore_all_slots` reloads per-slot files by index, so a stale
-            // pin could point a session at another session's restored KV.
+            // The KV is gone with the process: pins are meaningless, and the
+            // per-slot owner map would be stale, so clear it.
             shared.session_slots.lock().unwrap().clear();
         }
     }
@@ -1220,36 +1310,160 @@ fn slot_save_restore_id(port: u16, slot_id: usize, action: &str, filename: &str)
     }
 }
 
-/// Persist every slot of a multi-slot (`max_concurrent > 1`) model to
-/// `<slot_save_path>/<model>_slot<N>.bin`. Called before an idle unload so the
-/// whole resident rotation survives the process being killed (freeing VRAM and
-/// RAM), and can be restored on the next load. Best-effort; empty slots save 0
-/// tokens. Uses per-slot (not per-session) names because llama.cpp routes a
-/// returning session to a slot by longest-common-prefix.
-fn save_all_slots(model: &ModelConfig, port: u16, key: &str) {
+/// What a slot switch should do, decided purely from the slot's recorded state
+/// so it can be unit-tested without a backend.
+#[derive(Debug, PartialEq)]
+struct SwapPlan {
+    /// Session id whose KV must be written to disk before it is overwritten.
+    save_prev: Option<String>,
+    /// Restore the incoming session's snapshot into the slot.
+    restore: bool,
+}
+
+fn plan_swap(
+    prev: Option<&str>,
+    prev_dirty: bool,
+    prev_empty: bool,
+    sid: &str,
+    snapshot_exists: bool,
+) -> SwapPlan {
+    // Same session: keep the slot warm, no disk traffic at all.
+    if prev == Some(sid) {
+        return SwapPlan {
+            save_prev: None,
+            restore: false,
+        };
+    }
+    // A different (or unknown) occupant: snapshot it if it changed since the
+    // last save. Only a *known, dirty* owner is worth a disk write.
+    let save_prev = match prev {
+        Some(p) if prev_dirty => Some(p.to_string()),
+        _ => None,
+    };
+    // Restore ours when the slot's contents are safe to overwrite: either it is
+    // freshly empty, or it held a different known owner we are evicting. An
+    // adopted slot (`prev == None`, `empty == false`) has unknown contents and
+    // is never clobbered.
+    let restore = (prev_empty || prev.is_some()) && snapshot_exists;
+    SwapPlan { save_prev, restore }
+}
+
+/// Release a claimed slot gate and wake any held admission. Ownership of a
+/// claimed slot is tracked by [`SlotClaim`]; this is also used by tests.
+fn slot_gate_release(shared: &Shared, slot_id: usize) {
+    let mut b = shared.slot_busy.lock().unwrap();
+    if let Some(x) = b.get_mut(slot_id) {
+        *x = false;
+    }
+    shared.slot_busy_cv.notify_all();
+}
+
+/// A turn finished on `slot_id`: mark the owner's KV as changed so the next
+/// eviction (or unload) writes it out.
+fn mark_slot_complete(shared: &Shared, sid: &str, slot_id: usize) {
+    let mut occ = shared.slot_occ.lock().unwrap();
+    if let Some(o) = occ.get_mut(slot_id) {
+        if o.owner.as_deref() == Some(sid) {
+            o.dirty = true;
+        }
+    }
+}
+
+/// Reset all per-slot persistence state. `empty = true` after a fresh spawn or
+/// after a kill (KV gone); `empty = false` on adoption (contents unknown).
+fn reset_slot_state(shared: &Shared, empty: bool) {
+    {
+        let mut occ = shared.slot_occ.lock().unwrap();
+        for o in occ.iter_mut() {
+            *o = SlotOcc {
+                owner: None,
+                dirty: false,
+                empty,
+            };
+        }
+    }
+    {
+        let mut b = shared.slot_busy.lock().unwrap();
+        for x in b.iter_mut() {
+            *x = false;
+        }
+    }
+    shared.slot_busy_cv.notify_all();
+}
+
+/// Multi-slot session persistence. Called with `slot_id`'s gate held (so the
+/// slot is idle) whenever a request is about to be forwarded there:
+///   - if the slot already holds this session, do nothing (stay warm in RAM);
+///   - otherwise snapshot the outgoing owner to `<sid>.bin` if it changed, then
+///     restore this session's `<sid>.bin` if one exists.
+/// Session-named (not per-slot-index) so a returning session recovers *its own*
+/// context instead of whatever last occupied the slot.
+fn maybe_swap_slot_multi(shared: &Shared, model: &ModelConfig, sid: &str, slot_id: usize, port: u16) {
     let Some(dir) = &model.slot_save_path else {
         return;
     };
     if !Path::new(dir).is_dir() {
         return;
     }
-    for slot_id in 0..model.max_concurrent.max(1) {
-        let fname = format!("{}_slot{}.bin", slot_stem(key), slot_id);
+
+    let (prev, prev_dirty, prev_empty) = {
+        let occ = shared.slot_occ.lock().unwrap();
+        match occ.get(slot_id) {
+            Some(o) => (o.owner.clone(), o.dirty, o.empty),
+            None => (None, false, true),
+        }
+    };
+
+    let snapshot = Path::new(dir).join(format!("{}.bin", slot_stem(sid)));
+    let plan = plan_swap(
+        prev.as_deref(),
+        prev_dirty,
+        prev_empty,
+        sid,
+        snapshot.exists(),
+    );
+
+    if let Some(ref p) = plan.save_prev {
+        let fname = format!("{}.bin", slot_stem(p));
+        eprintln!("  slotsync: evict '{}' -> {} (slot {})", p, fname, slot_id);
         slot_save_restore_id(port, slot_id, "save", &fname);
+    }
+    if plan.restore {
+        eprintln!("  slotsync: restore '{}' into slot {}", sid, slot_id);
+        slot_save_restore_id(port, slot_id, "restore", &format!("{}.bin", slot_stem(sid)));
+    }
+
+    let mut occ = shared.slot_occ.lock().unwrap();
+    if let Some(o) = occ.get_mut(slot_id) {
+        *o = SlotOcc {
+            owner: Some(sid.to_string()),
+            dirty: false,
+            empty: false,
+        };
     }
 }
 
-/// Restore persisted per-slot snapshots into their slots after a cold load.
-fn restore_all_slots(model: &ModelConfig, port: u16, key: &str) {
+/// Persist the owner of every slot of a multi-slot (`max_concurrent > 1`) model
+/// to `<slot_save_path>/<sid>.bin`, but only for owners with unsaved changes.
+/// Called before an idle unload so the resident rotation survives the process
+/// being killed. Per-session names so the next load restores each session's own
+/// context lazily when it returns (see [`maybe_swap_slot_multi`]).
+fn save_all_slots(shared: &Shared, model: &ModelConfig, port: u16) {
     let Some(dir) = &model.slot_save_path else {
         return;
     };
-    for slot_id in 0..model.max_concurrent.max(1) {
-        let fname = format!("{}_slot{}.bin", slot_stem(key), slot_id);
-        if !Path::new(dir).join(&fname).exists() {
-            continue;
+    if !Path::new(dir).is_dir() {
+        return;
+    }
+    let occ: Vec<SlotOcc> = shared.slot_occ.lock().unwrap().clone();
+    for (slot_id, o) in occ.iter().enumerate() {
+        if let Some(ref sid) = o.owner {
+            if o.dirty {
+                let fname = format!("{}.bin", slot_stem(sid));
+                eprintln!("  slotsync: unload save '{}' -> {} (slot {})", sid, fname, slot_id);
+                slot_save_restore_id(port, slot_id, "save", &fname);
+            }
         }
-        slot_save_restore_id(port, slot_id, "restore", &fname);
     }
 }
 
@@ -1514,6 +1728,175 @@ fn respond_503(request: tiny_http::Request, body: String, retry_secs: u64) {
 /// Reader wrapper that runs a callback once the stream is exhausted (or
 /// dropped), used to release the per-model in-flight refcount exactly when the
 /// client has received the whole stream.
+// ---------------------------------------------------------------------------
+// Raw request/response capture (env-gated, off by default)
+// ---------------------------------------------------------------------------
+
+/// Stable, filesystem-safe capture tag: `<ts_ms>_<session>_<hash8>`.
+fn capture_tag(ts_ms: u64, sid: Option<&str>, body: &[u8]) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    body.hash(&mut h);
+    let sid_tag = sid.map(slot_stem).unwrap_or_else(|| "nosession".to_string());
+    format!("{}_{}_{:08x}", ts_ms, sid_tag, h.finish() as u32)
+}
+
+/// Metadata for one captured exchange; the completion line (with byte count and
+/// the backend-reported `cached_tokens`) is written when `CaptureReader` drops.
+struct Capture {
+    tag: String,
+    ts_ms: u64,
+    sid: Option<String>,
+    slot: Option<usize>,
+    desc: String,
+    model: String,
+    resp_path: String,
+    index_path: String,
+    cached: Arc<Mutex<Option<u64>>>,
+}
+
+/// Write the exact forwarded request body and return a [`Capture`] describing
+/// where the response tee and completion metadata go.
+fn capture_start(
+    dir: &str,
+    body: &[u8],
+    sid: Option<&str>,
+    slot: Option<usize>,
+    desc: &str,
+    model: &str,
+) -> Option<Capture> {
+    let base = Path::new(dir);
+    let reqs = base.join("requests");
+    let resps = base.join("responses");
+    if fs::create_dir_all(&reqs).is_err() || fs::create_dir_all(&resps).is_err() {
+        return None;
+    }
+    let ts_ms = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let tag = capture_tag(ts_ms, sid, body);
+    if fs::write(reqs.join(format!("{}.json", tag)), body).is_err() {
+        return None;
+    }
+    Some(Capture {
+        resp_path: resps
+            .join(format!("{}.sse", tag))
+            .to_string_lossy()
+            .into_owned(),
+        index_path: base.join("index.jsonl").to_string_lossy().into_owned(),
+        tag,
+        ts_ms,
+        sid: sid.map(|s| s.to_string()),
+        slot,
+        desc: desc.to_string(),
+        model: model.to_string(),
+        cached: Arc::new(Mutex::new(None)),
+    })
+}
+
+/// Tee the response stream to `<dir>/responses/<tag>.sse` and append one JSON
+/// line to `<dir>/index.jsonl` on completion. Read-only: bytes are unchanged.
+struct CaptureReader<R> {
+    inner: R,
+    file: Option<fs::File>,
+    cap: Option<Capture>,
+    bytes: u64,
+}
+
+impl<R: Read> CaptureReader<R> {
+    fn new(inner: R, cap: Capture) -> Self {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&cap.resp_path)
+            .ok();
+        CaptureReader {
+            inner,
+            file,
+            cap: Some(cap),
+            bytes: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for CaptureReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.bytes += n as u64;
+            if let Some(f) = self.file.as_mut() {
+                let _ = f.write_all(&buf[..n]);
+            }
+        }
+        Ok(n)
+    }
+}
+
+impl<R> Drop for CaptureReader<R> {
+    fn drop(&mut self) {
+        if let Some(mut f) = self.file.take() {
+            let _ = f.flush();
+        }
+        if let Some(cap) = self.cap.take() {
+            let cached = cap.cached.lock().unwrap().unwrap_or(0);
+            let line = json!({
+                "ts_ms": cap.ts_ms,
+                "tag": cap.tag,
+                "sid": cap.sid,
+                "slot": cap.slot,
+                "model": cap.model,
+                "desc": cap.desc,
+                "resp_bytes": self.bytes,
+                "cached_tokens": cached,
+                "resp_file": cap.resp_path,
+            })
+            .to_string();
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&cap.index_path)
+            {
+                let _ = writeln!(f, "{}", line);
+            }
+        }
+    }
+}
+
+/// Delete oldest capture files until the directory fits `max_bytes`.
+fn prune_capture(dir: &str, max_bytes: u64) {
+    let base = Path::new(dir);
+    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for sub in ["requests", "responses"] {
+        let Ok(rd) = fs::read_dir(base.join(sub)) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            if let Ok(m) = e.metadata() {
+                if m.is_file() {
+                    let t = m.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    total += m.len();
+                    files.push((t, m.len(), e.path()));
+                }
+            }
+        }
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(t, _, _)| *t);
+    for (_, len, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
 struct TrackingReader<R> {
     inner: Option<R>,
     on_eof: Option<Box<dyn FnOnce() + Send>>,
@@ -1734,10 +2117,21 @@ fn forward_llm(
     port: u16,
     session: Option<String>,
     ram_skipped: bool,
+    claim: Option<SlotClaim>,
 ) {
-    let slot = session
-        .as_deref()
-        .and_then(|sid| shared.config.models.get(key).and_then(|m| assign_slot(&shared, m, sid)));
+    // The slot was already claimed (gate held) during admission; `claim` is held
+    // for the whole function and releases the gate on drop.
+    let slot = claim.as_ref().map(|c| c.slot);
+    // Multi-slot persistence: the slot's gate is already held (so the swap always
+    // sees an idle slot), so just snapshot the outgoing owner and restore ours
+    // before the request is sent.
+    if let (Some(slot_id), Some(sid), Some(m)) =
+        (slot, session.as_deref(), shared.config.models.get(key))
+    {
+        if m.max_concurrent > 1 && m.slot_save_path.is_some() {
+            maybe_swap_slot_multi(&shared, m, sid, slot_id, port);
+        }
+    }
     let (out_body, pin_applied) = rewrite_body_model(&body, canonical, slot);
     if slot.is_some() && !pin_applied {
         if let Some(sid) = session.as_deref() {
@@ -1747,6 +2141,7 @@ fn forward_llm(
             );
         }
     }
+    let _claim = claim;
 
     let mut headers: Vec<(String, String)> = Vec::new();
     for h in request.headers() {
@@ -1783,6 +2178,15 @@ fn forward_llm(
         "  fwd[{}] -> {} (model {}){}{}",
         method, backend_url, key, sid_tag, desc_tag
     );
+
+    // Optional raw capture (env `LLM_PROXY_CAPTURE_DIR`). The request body is
+    // written now; the response is teed and the completion line (with the
+    // backend-reported cached_tokens) is written when the reader drops.
+    let capture = shared
+        .capture_dir
+        .as_deref()
+        .and_then(|dir| capture_start(dir, &out_body, session.as_deref(), slot, &desc, key));
+    let capture_cached = capture.as_ref().map(|c| Arc::clone(&c.cached));
 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
@@ -1855,6 +2259,9 @@ fn forward_llm(
                     Box::new(CacheHitReader::new(
                         body_reader,
                         Box::new(move |cached: u64| {
+                            if let Some(cell) = &capture_cached {
+                                *cell.lock().unwrap() = Some(cached);
+                            }
                             if cached > 0 {
                                 if sh.ram_miss.lock().unwrap().remove(&s) {
                                     eprintln!(
@@ -1871,6 +2278,11 @@ fn forward_llm(
                         }),
                     ))
                 }
+                None => body_reader,
+            };
+            // Tee the client-visible response to disk when capturing.
+            let body_reader: Box<dyn Read + Send> = match capture {
+                Some(cap) => Box::new(CaptureReader::new(body_reader, cap)),
                 None => body_reader,
             };
             let response = Response::new(
@@ -2096,27 +2508,35 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
     } else {
         None
     };
-    let _permit: Option<LlamaPermit> = if model.engine == "llamacpp" && model.max_concurrent > 1 {
-        let mut c = shared.llamacpp_sem.lock().unwrap();
-        if *c > 0 {
-            *c -= 1;
-            Some(LlamaPermit {
+    // Multi-slot models are admitted by claiming one physical slot gate (no
+    // separate permit counter). If every slot is busy the request is HELD
+    // server-side up to `sched_hold_ms` and admitted as soon as one frees; only
+    // on timeout is a single retryable 503 sent. A held request consumes no
+    // slot, so it can never starve the other slots (the old bug).
+    let claim: Option<SlotClaim> = if model.engine == "llamacpp" && model.max_concurrent > 1 {
+        match admit_multi_slot(&shared, &model, sid.as_deref()) {
+            Some(slot) => Some(SlotClaim {
                 shared: Arc::clone(&shared),
-            })
-        } else {
-            eprintln!(
-                "  reject[llamacpp] 503 ({} slots busy, retry {}s)",
-                model.max_concurrent, model.retry_secs
-            );
-            respond_503(
-                request,
-                format!(
-                    "Busy: all {} sessions in use. Retry in {}s.",
-                    model.max_concurrent, model.retry_secs
-                ),
-                model.retry_secs,
-            );
-            return;
+                slot,
+                sid: sid.clone(),
+            }),
+            None => {
+                eprintln!(
+                    "  reject[llamacpp] 503 (all {} slots busy for {:.0}s, retry {}s)",
+                    model.max_concurrent,
+                    shared.config.sched_hold_ms as f64 / 1000.0,
+                    model.retry_secs
+                );
+                respond_503(
+                    request,
+                    format!(
+                        "Busy: all {} sessions in use. Retry in {}s.",
+                        model.max_concurrent, model.retry_secs
+                    ),
+                    model.retry_secs,
+                );
+                return;
+            }
         }
     } else {
         None
@@ -2165,6 +2585,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                 port,
                 sid.clone(),
                 ram_skipped,
+                claim,
             );
         }
         Decision::Load => {
@@ -2201,6 +2622,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                         port,
                         sid.clone(),
                         ram_skipped,
+                        claim,
                     );
                 }
                 Err(e) => {
@@ -2259,6 +2681,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                             port,
                             sid.clone(),
                             ram_skipped,
+                            claim,
                         );
                     }
                     Err(e) => {
@@ -2340,13 +2763,32 @@ fn main() {
         loader_cv: Condvar::new(),
         loaded_cv: Condvar::new(),
         llamacpp_lock: Mutex::new(()),
-        llamacpp_sem: Mutex::new(max_concurrent),
         sched: Mutex::new(SchedState::default()),
         sched_cv: Condvar::new(),
         slot_swap: Mutex::new(SlotSwap::default()),
         ram_ready: Mutex::new(HashSet::new()),
         ram_miss: Mutex::new(HashSet::new()),
         session_slots: Mutex::new(HashMap::new()),
+        slot_occ: Mutex::new(
+            (0..max_concurrent)
+                .map(|_| SlotOcc {
+                    owner: None,
+                    dirty: false,
+                    empty: true,
+                })
+                .collect(),
+        ),
+        slot_busy: Mutex::new(vec![false; max_concurrent]),
+        slot_busy_cv: Condvar::new(),
+        capture_dir: env::var("LLM_PROXY_CAPTURE_DIR")
+            .ok()
+            .filter(|s| !s.is_empty()),
+        capture_max_bytes: env::var("LLM_PROXY_CAPTURE_MAX_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(2048)
+            * 1024
+            * 1024,
     });
 
     // Reconcile backends from a previous proxy instance: adopt healthy ones so
@@ -2514,13 +2956,25 @@ mod tests {
             loader_cv: Condvar::new(),
             loaded_cv: Condvar::new(),
             llamacpp_lock: Mutex::new(()),
-            llamacpp_sem: Mutex::new(max_concurrent),
             sched: Mutex::new(SchedState::default()),
             sched_cv: Condvar::new(),
             slot_swap: Mutex::new(SlotSwap::default()),
             ram_ready: Mutex::new(HashSet::new()),
             ram_miss: Mutex::new(HashSet::new()),
             session_slots: Mutex::new(HashMap::new()),
+            slot_occ: Mutex::new(
+                (0..max_concurrent)
+                    .map(|_| SlotOcc {
+                        owner: None,
+                        dirty: false,
+                        empty: true,
+                    })
+                    .collect(),
+            ),
+            slot_busy: Mutex::new(vec![false; max_concurrent]),
+            slot_busy_cv: Condvar::new(),
+            capture_dir: None,
+            capture_max_bytes: 0,
         })
     }
 
@@ -2535,6 +2989,67 @@ mod tests {
         );
         assert_eq!(resolve_model_key(&c, "Gemma-3-12B-IT").unwrap(), "gemma");
         assert!(resolve_model_key(&c, "nope").is_err());
+    }
+
+    #[test]
+    fn plan_swap_same_session_stays_warm() {
+        // Consecutive turns of one session must never touch disk.
+        assert_eq!(
+            plan_swap(Some("s1"), true, false, "s1", true),
+            SwapPlan { save_prev: None, restore: false }
+        );
+    }
+
+    #[test]
+    fn plan_swap_eviction_saves_dirty_owner_and_restores() {
+        // Evicting a dirty owner with a snapshot for the incoming session:
+        // save the outgoing, restore the incoming.
+        assert_eq!(
+            plan_swap(Some("s1"), true, false, "s2", true),
+            SwapPlan { save_prev: Some("s1".to_string()), restore: true }
+        );
+    }
+
+    #[test]
+    fn plan_swap_skips_save_when_owner_clean() {
+        // No new turn since the last save -> no redundant disk write.
+        assert_eq!(
+            plan_swap(Some("s1"), false, false, "s2", true),
+            SwapPlan { save_prev: None, restore: true }
+        );
+    }
+
+    #[test]
+    fn plan_swap_restores_into_fresh_empty_slot() {
+        assert_eq!(
+            plan_swap(None, false, true, "s1", true),
+            SwapPlan { save_prev: None, restore: true }
+        );
+        // No snapshot -> nothing to restore.
+        assert_eq!(
+            plan_swap(None, false, true, "s1", false),
+            SwapPlan { save_prev: None, restore: false }
+        );
+    }
+
+    #[test]
+    fn plan_swap_never_clobbers_adopted_slot() {
+        // prev == None and empty == false: adopted backend, contents unknown.
+        assert_eq!(
+            plan_swap(None, false, false, "s1", true),
+            SwapPlan { save_prev: None, restore: false }
+        );
+    }
+
+    #[test]
+    fn capture_tag_is_stable_and_sanitized() {
+        let a = capture_tag(1234, Some("ses_ab/cd"), b"body");
+        assert_eq!(a, capture_tag(1234, Some("ses_ab/cd"), b"body"));
+        assert!(a.starts_with("1234_ses_ab_cd_"));
+        assert!(!a.contains('/'));
+        // Different bodies -> different tags; no session -> "nosession".
+        assert_ne!(a, capture_tag(1234, Some("ses_ab/cd"), b"other"));
+        assert!(capture_tag(1, None, b"x").starts_with("1_nosession_"));
     }
 
     #[test]
@@ -2593,44 +3108,72 @@ mod tests {
     }
 
     #[test]
-    fn assign_slot_bounds_and_balances_live_sessions() {
+    fn try_claim_slot_is_atomic_and_repoints_busy_pins() {
         let shared = test_shared(multislot_config());
         let model = shared.config.models.get("bonsai").unwrap();
+        assert_eq!(model.max_concurrent, 2);
 
-        // More distinct sessions than slots: every returned slot is in range.
-        for i in 0..5 {
-            let s = assign_slot(&shared, model, &format!("s{}", i)).unwrap();
-            assert!(s < model.max_concurrent, "slot {} out of range", s);
-        }
-
-        // Age every pin past the idle timeout so the next assignments start from
-        // a clean (pruned) map.
-        let old = Instant::now() - Duration::from_secs(shared.config.idle_timeout_secs + 1);
-        for v in shared.session_slots.lock().unwrap().values_mut() {
-            v.1 = old;
-        }
-
-        // Two concurrently-live distinct sessions get distinct slots.
-        let a = assign_slot(&shared, model, "live-a").unwrap();
-        let b = assign_slot(&shared, model, "live-b").unwrap();
+        // Two live sessions claim distinct slots; a third finds none free.
+        let a = try_claim_slot(&shared, model, Some("A")).unwrap();
+        let b = try_claim_slot(&shared, model, Some("B")).unwrap();
         assert_ne!(a, b, "two live sessions must not share a slot");
-        assert!(a < model.max_concurrent && b < model.max_concurrent);
+        assert!(try_claim_slot(&shared, model, Some("C")).is_none());
 
-        // A stale out-of-range cached index is dropped and reassigned in range.
+        // A returning session (its slot was released when the last stream ended)
+        // gets its pinned slot back while it is free.
+        slot_gate_release(&shared, a);
+        assert_eq!(try_claim_slot(&shared, model, Some("A")).unwrap(), a);
+
+        // Release A again; a *new* session takes the free slot even though B's
+        // pin is on the other one.
+        slot_gate_release(&shared, a);
+        let c = try_claim_slot(&shared, model, Some("C")).unwrap();
+        assert_eq!(c, a);
+        assert_eq!(shared.session_slots.lock().unwrap().get("C").unwrap().0, a);
+
+        // Release B and a fresh session claims it.
+        slot_gate_release(&shared, b);
+        let d = try_claim_slot(&shared, model, Some("D")).unwrap();
+        assert_eq!(d, b);
+
+        // A session whose stale pin is out of range still gets an in-range slot
+        // once one is free.
+        slot_gate_release(&shared, c);
         shared
             .session_slots
             .lock()
             .unwrap()
             .insert("stale".to_string(), (99, Instant::now()));
-        let s = assign_slot(&shared, model, "stale").unwrap();
+        let s = try_claim_slot(&shared, model, Some("stale")).unwrap();
         assert!(s < model.max_concurrent, "stale index not corrected: {}", s);
+    }
 
-        // An in-range cached pin is reused (warm slot) and its timestamp is
-        // refreshed, so it is not pruned as stale.
-        assert_eq!(assign_slot(&shared, model, "live-a").unwrap(), a);
-        let cutoff = Instant::now() - Duration::from_secs(shared.config.idle_timeout_secs);
-        let m = shared.session_slots.lock().unwrap();
-        assert!(m.get("live-a").map(|(_, t)| *t > cutoff).unwrap_or(false));
+    #[test]
+    fn admit_multi_slot_holds_until_a_slot_frees() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let shared = test_shared(multislot_config());
+        let model = shared.config.models.get("bonsai").unwrap().clone();
+
+        // Fill every slot.
+        let c0 = try_claim_slot(&shared, &model, Some("a")).unwrap();
+        let _c1 = try_claim_slot(&shared, &model, Some("b")).unwrap();
+
+        // Hold cap is tiny so the test is fast.
+        let shared2 = Arc::clone(&shared);
+        let model2 = model.clone();
+        let done = Arc::new(AtomicUsize::new(0));
+        let done2 = Arc::clone(&done);
+        let waiter = std::thread::spawn(move || {
+            let slot = admit_multi_slot(&shared2, &model2, Some("waiter"));
+            done2.store(slot.map(|s| s + 1).unwrap_or(0), Ordering::SeqCst);
+        });
+
+        // Give the waiter a moment to enter the hold, then free a slot.
+        std::thread::sleep(Duration::from_millis(100));
+        slot_gate_release(&shared, c0);
+        waiter.join().unwrap();
+        let got = done.load(Ordering::SeqCst);
+        assert_eq!(got, c0 + 1, "held waiter should claim the freed slot");
     }
 
     #[test]
