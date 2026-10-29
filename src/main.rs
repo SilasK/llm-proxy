@@ -16,8 +16,33 @@ use tiny_http::{Header, Method, Response, Server, StatusCode};
 /// silence, so upstream proxies (Cloudflare 524, ~100s edge idle timeout) never
 /// see a stale origin connection during a long prefill. SSE comments (`: ...`)
 /// are ignored by compliant clients. Only applies to `text/event-stream`.
-const SSE_KEEPALIVE_SECS: Duration = Duration::from_secs(60);
-const SSE_KEEPALIVE_BYTES: &[u8] = b": keepalive\n\n";
+///
+/// Two constraints learned the hard way (multiple 524s on 90k-token prefills):
+///  - `tiny_http` sends the body through `chunked_transfer::Encoder`, which
+///    buffers up to **8 KiB** internally and is only flushed when that buffer
+///    fills or the response ends (it then writes through a 1 KiB `BufWriter`
+///    that is likewise only flushed at the end). A short keepalive comment
+///    therefore never leaves the process during the prefill: it sits in the
+///    encoder buffer, the edge still sees ~100s of silence, and 524s. The
+///    payload is padded past the 8 KiB buffer, which is what forces it onto the
+///    wire (verified against a probe: 2 KiB stays buffered to EOF, 8 KiB+ is
+///    delivered immediately). It also means ordinary token streaming reaches
+///    the client in ~8 KiB bursts — so a *slow* long generation can approach
+///    the edge timeout on its own, which is the other reason to keep this low.
+///  - the interval must be well under the edge timeout.
+const SSE_KEEPALIVE_SECS: Duration = Duration::from_secs(15);
+/// SSE comment line repeated until the payload exceeds the encoder's 8 KiB
+/// buffer (clients ignore `:` comment lines, so this is protocol-safe).
+const SSE_KEEPALIVE_LINE: &[u8] = b": keepalive\n";
+const SSE_KEEPALIVE_PAD: usize = 12288;
+
+fn sse_keepalive_bytes() -> Vec<u8> {
+    let mut out = Vec::with_capacity(SSE_KEEPALIVE_PAD);
+    while out.len() < SSE_KEEPALIVE_PAD {
+        out.extend_from_slice(SSE_KEEPALIVE_LINE);
+    }
+    out
+}
 
 // ---------------------------------------------------------------------------
 // Config
@@ -116,10 +141,9 @@ struct AppConfig {
     /// Session-scheduler hold cap (ms): a seen/warm session that collides with a
     /// busy warm set is HELD server-side up to this long instead of being 503'd.
     /// Once the cap elapses the request gets a retryable 503 + Retry-After, so
-    /// the client's retry loop re-queues it (a longer hold would instead trip the
-    /// client HTTP stack's headers timeout, which is NOT retried and kills the
-    /// request). Must stay below the client's headers timeout (undici default
-    /// 300s) so the 503 lands before the abort.
+    /// the client's retry loop re-queues it. Must stay below the Cloudflare edge
+    /// idle timeout (~100s) — a longer hold is killed at the edge with a 524,
+    /// which the client does not retry.
     #[serde(default = "default_sched_hold_ms")]
     sched_hold_ms: u64,
     #[serde(default)]
@@ -144,12 +168,19 @@ fn default_lease_secs() -> u64 {
 fn default_max_sessions() -> usize {
     2
 }
-/// Default session-scheduler hold cap: 4 minutes. Holds the connection (no
+/// Default session-scheduler hold cap: 85 seconds. Holds the connection (no
 /// headers) while a warm spot is busy, then falls back to a retryable 503 so
-/// the client retries and eventually gets in — instead of the client's HTTP
-/// stack silently aborting on its own headers timeout with no retry.
+/// the client retries and eventually gets in.
+///
+/// This must stay below the SHORTEST timeout on the path, which is not the
+/// client's own headers timeout (undici, 300s) but the Cloudflare edge: a
+/// tunneled request that sends no bytes for ~100s is killed with a **524**,
+/// which the client does NOT retry (isRetryable is false) — it surfaces as a
+/// hard failure. The old 240s default guaranteed that 524 for any session that
+/// collided with a busy warm set. 85s leaves ~15s of margin and, like
+/// `hold_ms`, keeps the fallback a retryable 503 instead of an edge timeout.
 fn default_sched_hold_ms() -> u64 {
-    240_000
+    85_000
 }
 fn default_slot_retention_secs() -> u64 {
     7 * 24 * 3600
@@ -365,6 +396,14 @@ fn admit_multi_slot(shared: &Shared, model: &ModelConfig, sid: Option<&str>) -> 
         let guard = shared.slot_busy.lock().unwrap();
         let _ = shared.slot_busy_cv.wait_timeout(guard, wait).unwrap();
         if let Some(slot) = try_claim_slot(shared, model, sid) {
+            if start.elapsed() > Duration::from_secs(1) {
+                eprintln!(
+                    "  sched: held '{}' {:.0}s for a free slot, then admitted on slot {}",
+                    sid.unwrap_or("-"),
+                    start.elapsed().as_secs_f64(),
+                    slot
+                );
+            }
             return Some(slot);
         }
     }
@@ -2016,6 +2055,10 @@ impl<R: Read> Read for CacheHitReader<R> {
 struct KeepAliveReader {
     rx: mpsc::Receiver<io::Result<Vec<u8>>>,
     buf: io::Cursor<Vec<u8>>,
+    /// True when the last chunk the backend sent ended on an SSE event boundary.
+    /// A keepalive comment must never be spliced into a half-written event, so
+    /// it is only emitted while the backend is between events.
+    at_boundary: bool,
     on_eof: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -2049,6 +2092,7 @@ impl KeepAliveReader {
         KeepAliveReader {
             rx,
             buf: io::Cursor::new(Vec::new()),
+            at_boundary: true,
             on_eof: Some(on_eof),
         }
     }
@@ -2075,6 +2119,7 @@ impl Read for KeepAliveReader {
                         self.finish();
                         return Ok(0);
                     }
+                    self.at_boundary = chunk.ends_with(b"\n");
                     self.buf = io::Cursor::new(chunk);
                     let n = self.buf.read(out)?;
                     if n > 0 {
@@ -2087,8 +2132,26 @@ impl Read for KeepAliveReader {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     // Backend silent for the keepalive window: emit a comment.
-                    let n = out.len().min(SSE_KEEPALIVE_BYTES.len());
-                    out[..n].copy_from_slice(&SSE_KEEPALIVE_BYTES[..n]);
+                    // While the reader is mid-event, wait another window rather
+                    // than splicing a comment into a half-written payload.
+                    if !self.at_boundary {
+                        continue;
+                    }
+                    let keepalive = sse_keepalive_bytes();
+                    let n = out.len().min(keepalive.len());
+                    out[..n].copy_from_slice(&keepalive[..n]);
+                    // `io::copy` reads at most 8 KiB at a time, so the tail of
+                    // the pad has to be handed out on the *next* read: that
+                    // second write is what pushes the encoder's full 8 KiB
+                    // buffer out to the socket.
+                    if n < keepalive.len() {
+                        self.buf = io::Cursor::new(keepalive[n..].to_vec());
+                    }
+                    eprintln!(
+                        "  keepalive: backend silent {}s — flushing {}B of SSE comments",
+                        SSE_KEEPALIVE_SECS.as_secs(),
+                        keepalive.len()
+                    );
                     return Ok(n);
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -2491,6 +2554,14 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                     );
                     return;
                 }
+                // Visibility for the hold path: a long wait is the other way a
+                // client can hit the Cloudflare 524 (no bytes until we forward),
+                // so log how long the collision actually lasted.
+                eprintln!(
+                    "  sched: held '{}' {:.0}s, then admitted",
+                    sid,
+                    hold_start.elapsed().as_secs_f64()
+                );
             } else {
                 shared.sched_cv.notify_all();
                 drop(sc);
@@ -3259,5 +3330,50 @@ mod tests {
         s3.last_active.insert("a".to_string(), Instant::now() - Duration::from_secs(120));
         assert_eq!(sched_admit(&mut s3, "c", 1, lease), (true, 0));
         assert_eq!(s3.admitted, vec!["c".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod keepalive_tests {
+    use super::*;
+
+    /// A backend that stays silent for `silent` then emits one SSE event.
+    struct Silent {
+        silent: Duration,
+        payload: Option<Vec<u8>>,
+    }
+    impl Read for Silent {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if let Some(p) = self.payload.take() {
+                let n = out.len().min(p.len());
+                out[..n].copy_from_slice(&p[..n]);
+                return Ok(n);
+            }
+            thread::sleep(self.silent);
+            self.payload = Some(b"data: {\"ok\":true}\n\n".to_vec());
+            self.read(out)
+        }
+    }
+
+    /// The keepalive must be large enough that `io::copy`'s two 8 KiB reads
+    /// push tiny_http's 8 KiB `chunked_transfer` buffer out. Anything smaller is
+    /// silently held until the response ends — the exact bug that produced 524s.
+    #[test]
+    fn keepalive_payload_exceeds_encoder_buffer() {
+        let pad = sse_keepalive_bytes();
+        assert!(pad.len() > 8192, "pad {} <= 8192", pad.len());
+        assert!(pad.starts_with(b": "), "must be an SSE comment, not an event");
+        assert!(pad.ends_with(b"\n"));
+    }
+
+    /// Silences shorter than the keepalive window pass through untouched.
+    #[test]
+    fn short_silence_is_not_padded() {
+        let inner = Silent { silent: Duration::from_millis(10), payload: None };
+        let mut r = KeepAliveReader::new(inner, Box::new(|| {}));
+        let mut out = vec![0u8; 4096];
+        let n = r.read(&mut out).unwrap();
+        assert!(n > 0);
+        assert_eq!(&out[..n], b"data: {\"ok\":true}\n\n");
     }
 }
