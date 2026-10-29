@@ -146,6 +146,16 @@ struct AppConfig {
     /// which the client does not retry.
     #[serde(default = "default_sched_hold_ms")]
     sched_hold_ms: u64,
+    /// Force the disk save/restore on every session switch instead of trusting
+    /// llama.cpp's RAM prompt cache ("RAM-warm skip"). On hybrid/recurrent
+    /// models the RAM path has no non-checkpoint fallback, and a slot overwritten
+    /// by any foreign request loses the checkpoints a returning session needs —
+    /// so the skip occasionally costs a full re-prefill. Measured on the 3090 Ti
+    /// at ~100k context: save 3.15 s + restore 0.29 s (1.16 GiB) per *switch*,
+    /// against 40–100 s for a miss; consecutive requests of the same session
+    /// never swap. Enable when snapshots are cheap relative to a re-prefill.
+    #[serde(default)]
+    slot_swap_always: bool,
     #[serde(default)]
     llama_server_bin: String,
     /// Disk slot-save retention: delete snapshot files older than this (default
@@ -1543,7 +1553,12 @@ fn maybe_swap_slot(shared: &Shared, model: &ModelConfig, sid: &str, port: u16) -
         r.contains(sid) && prev.as_deref().map(|p| r.contains(p)).unwrap_or(false)
     };
     let disowned = shared.ram_miss.lock().unwrap().contains(sid);
-    if !slot_empty && ready && !disowned && ram_holds_warm_set(shared, model) {
+    if !shared.config.slot_swap_always
+        && !slot_empty
+        && ready
+        && !disowned
+        && ram_holds_warm_set(shared, model)
+    {
         eprintln!(
             "  slotswap: '{}' — RAM-warm, skipping disk (warm set fits --cache-ram)",
             sid
@@ -1558,6 +1573,7 @@ fn maybe_swap_slot(shared: &Shared, model: &ModelConfig, sid: &str, port: u16) -
     // self-restore, since a restore clears the slot's in-RAM context
     // checkpoints (forcing a full re-prefill on hybrid-recurrent models).
     let had_prev = prev.as_deref().is_some_and(|p| p != sid);
+    let swap_start = Instant::now();
     if let Some(ref prev) = prev {
         if prev != sid {
             slot_save_restore(port, "save", &format!("{}.bin", slot_stem(prev)));
@@ -1567,8 +1583,18 @@ fn maybe_swap_slot(shared: &Shared, model: &ModelConfig, sid: &str, port: u16) -
     // Restore `sid`'s state if we have a snapshot for it and the slot is empty
     // (fresh spawn / post-kill) or was just saved (a different session was in
     // the slot). Never restore over an unknown/adopted slot.
-    if snapshot.exists() && (slot_empty || had_prev) {
+    let restored = snapshot.exists() && (slot_empty || had_prev);
+    if restored {
         slot_save_restore(port, "restore", &format!("{}.bin", stem));
+    }
+    if had_prev {
+        eprintln!(
+            "  slotswap: '{}' — disk swap {}ms (restored={}, forced={})",
+            sid,
+            swap_start.elapsed().as_millis(),
+            restored,
+            shared.config.slot_swap_always
+        );
     }
 
     // KV is now loaded into this backend: it may be served from RAM next time.
