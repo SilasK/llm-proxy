@@ -599,6 +599,12 @@ struct Shared {
     /// spawn/kill/adopt. The proxy cannot query llama.cpp's prompt cache, so it
     /// tracks presence itself; the disk swap is skipped only for these sessions.
     ram_ready: Mutex<HashSet<String>>,
+    /// Sessions whose KV currently sitting in the slot is *not* their own
+    /// continuation (a title/aux call, an edited message or an undo re-evaluated
+    /// the prompt from a different prefix). Saving that slot would overwrite the
+    /// session's good snapshot with garbage, so the save is skipped and the next
+    /// request restores instead.
+    divergent: Mutex<HashSet<String>>,
     /// Sessions where a skipped disk swap produced a full re-prefill
     /// (`cached_tokens == 0`). They always get the disk guarantee again until a
     /// later request shows a RAM hit.
@@ -1604,7 +1610,18 @@ fn maybe_swap_slot(shared: &Shared, model: &ModelConfig, sid: &str, port: u16) -
     let swap_start = Instant::now();
     if let Some(ref prev) = prev {
         if prev != sid {
-            slot_save_restore(port, "save", &format!("{}.bin", slot_stem(prev)));
+            // The outgoing owner's in-slot KV is worthless if its last request
+            // diverged (title/aux call, undo, edited message): saving it would
+            // replace a good snapshot with garbage. Keep the snapshot and let
+            // the session restore it on its next request.
+            if shared.divergent.lock().unwrap().contains(prev) {
+                eprintln!(
+                    "  slotswap: '{}' — slot holds a divergent prompt, keeping its snapshot",
+                    prev
+                );
+            } else {
+                slot_save_restore(port, "save", &format!("{}.bin", slot_stem(prev)));
+            }
         }
     }
 
@@ -1614,6 +1631,7 @@ fn maybe_swap_slot(shared: &Shared, model: &ModelConfig, sid: &str, port: u16) -
     let restored = snapshot.exists() && (slot_empty || had_prev || forced_restore);
     if restored {
         slot_save_restore(port, "restore", &format!("{}.bin", stem));
+        shared.divergent.lock().unwrap().remove(sid);
     }
     if had_prev || forced_restore {
         eprintln!(
@@ -2408,7 +2426,9 @@ fn forward_llm(
                                 *cell.lock().unwrap() = Some(c);
                             }
                             if reused >= DIVERGENCE_REUSE_RATIO {
-                                // Healthy prefix reuse: clear any pending restore.
+                                // Healthy prefix reuse: the slot holds this
+                                // session's own continuation again.
+                                sh.divergent.lock().unwrap().remove(&s);
                                 if sh.ram_miss.lock().unwrap().remove(&s) {
                                     eprintln!(
                                         "  ramcheck: '{}' — cache reuse restored (cached={}/{}), restore flag cleared",
@@ -2423,6 +2443,7 @@ fn forward_llm(
                             // (a title/aux call under the same session id). Either
                             // way the in-slot KV is not trustworthy for this
                             // session, so the next request must restore from disk.
+                            sh.divergent.lock().unwrap().insert(s.clone());
                             if sh.ram_miss.lock().unwrap().insert(s.clone()) {
                                 eprintln!(
                                     "  divergence: '{}' re-evaluated {} of {} tokens ({:.0}% reuse{}) — disk restore forced for the next request",
@@ -3024,6 +3045,7 @@ fn main() {
         slot_swap: Mutex::new(SlotSwap::default()),
         ram_ready: Mutex::new(HashSet::new()),
         ram_miss: Mutex::new(HashSet::new()),
+        divergent: Mutex::new(HashSet::new()),
         session_slots: Mutex::new(HashMap::new()),
         slot_occ: Mutex::new(
             (0..max_concurrent)
@@ -3217,6 +3239,7 @@ mod tests {
             slot_swap: Mutex::new(SlotSwap::default()),
             ram_ready: Mutex::new(HashSet::new()),
             ram_miss: Mutex::new(HashSet::new()),
+        divergent: Mutex::new(HashSet::new()),
             session_slots: Mutex::new(HashMap::new()),
             slot_occ: Mutex::new(
                 (0..max_concurrent)
