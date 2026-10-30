@@ -30,6 +30,15 @@ use tiny_http::{Header, Method, Response, Server, StatusCode};
 ///    the client in ~8 KiB bursts — so a *slow* long generation can approach
 ///    the edge timeout on its own, which is the other reason to keep this low.
 ///  - the interval must be well under the edge timeout.
+/// Divergence guard thresholds. A request whose backend-reported prefix reuse
+/// falls below `DIVERGENCE_REUSE_RATIO` for a prompt of at least
+/// `DIVERGENCE_MIN_PROMPT` tokens re-evaluated most of its own history, so the
+/// slot's KV + checkpoints for that session cannot be trusted for the next
+/// request (a title/aux call or an edited message will do this). The session is
+/// then forced onto the disk-restore path once.
+const DIVERGENCE_MIN_PROMPT: u64 = 8192;
+const DIVERGENCE_REUSE_RATIO: f64 = 0.5;
+
 const SSE_KEEPALIVE_SECS: Duration = Duration::from_secs(15);
 /// SSE comment line repeated until the payload exceeds the encoder's 8 KiB
 /// buffer (clients ignore `:` comment lines, so this is protocol-safe).
@@ -1573,6 +1582,12 @@ fn maybe_swap_slot(shared: &Shared, model: &ModelConfig, sid: &str, port: u16) -
     // self-restore, since a restore clears the slot's in-RAM context
     // checkpoints (forcing a full re-prefill on hybrid-recurrent models).
     let had_prev = prev.as_deref().is_some_and(|p| p != sid);
+    // A request from the *same* session can still leave the slot untrustworthy:
+    // a divergent prompt (title/aux call) overwrites the KV and its checkpoints,
+    // so the session's own continuation is no longer extendable in place. The
+    // divergence guard marks that session; honour it with a disk restore.
+    let forced_restore = prev.as_deref() == Some(sid)
+        && shared.ram_miss.lock().unwrap().remove(sid);
     let swap_start = Instant::now();
     if let Some(ref prev) = prev {
         if prev != sid {
@@ -1583,17 +1598,18 @@ fn maybe_swap_slot(shared: &Shared, model: &ModelConfig, sid: &str, port: u16) -
     // Restore `sid`'s state if we have a snapshot for it and the slot is empty
     // (fresh spawn / post-kill) or was just saved (a different session was in
     // the slot). Never restore over an unknown/adopted slot.
-    let restored = snapshot.exists() && (slot_empty || had_prev);
+    let restored = snapshot.exists() && (slot_empty || had_prev || forced_restore);
     if restored {
         slot_save_restore(port, "restore", &format!("{}.bin", stem));
     }
-    if had_prev {
+    if had_prev || forced_restore {
         eprintln!(
-            "  slotswap: '{}' — disk swap {}ms (restored={}, forced={})",
+            "  slotswap: '{}' — disk swap {}ms (restored={}, forced={}, divergence_guard={})",
             sid,
             swap_start.elapsed().as_millis(),
             restored,
-            shared.config.slot_swap_always
+            shared.config.slot_swap_always,
+            forced_restore
         );
     }
 
@@ -2011,58 +2027,73 @@ impl<R> Drop for TrackingReader<R> {
 struct CacheHitReader<R> {
     inner: R,
     tail: Vec<u8>,
-    on_hit: Option<Box<dyn FnOnce(u64) + Send>>,
+    prompt: Option<u64>,
+    cached: Option<u64>,
+    on_done: Option<Box<dyn FnOnce(Option<u64>, Option<u64>) + Send>>,
 }
 
 impl<R: Read> CacheHitReader<R> {
-    fn new(inner: R, on_hit: Box<dyn FnOnce(u64) + Send>) -> Self {
+    fn new(
+        inner: R,
+        on_done: Box<dyn FnOnce(Option<u64>, Option<u64>) + Send>,
+    ) -> Self {
         CacheHitReader {
             inner,
             tail: Vec::new(),
-            on_hit: Some(on_hit),
+            prompt: None,
+            cached: None,
+            on_done: Some(on_done),
         }
+    }
+}
+
+/// Parse the integer following `needle` in `window` (which must start at a
+/// scan offset), accepting only a complete digit run terminated by a delimiter.
+fn grab_counter(window: &[u8], needle: &[u8]) -> Option<u64> {
+    let pos = window.windows(needle.len()).position(|w| w == needle)?;
+    let mut i = pos + needle.len();
+    while i < window.len() && window[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut j = i;
+    while j < window.len() && window[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j > i && j < window.len() {
+        std::str::from_utf8(&window[i..j]).ok()?.parse::<u64>().ok()
+    } else {
+        None
     }
 }
 
 impl<R: Read> Read for CacheHitReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
-        if n == 0 || self.on_hit.is_none() {
+        if self.on_done.is_none() {
             return Ok(n);
         }
-        self.tail.extend_from_slice(&buf[..n]);
-
-        const NEEDLE: &[u8] = b"\"cached_tokens\":";
-        // Only the newly appended bytes (plus a generous overlap for a needle
-        // split across reads) can hold a fresh occurrence: rescanning the whole
-        // window on every read would be O(stream^2).
-        let start = self.tail.len().saturating_sub(n + NEEDLE.len() + 24);
-        if let Some(rel) = self.tail[start..].windows(NEEDLE.len()).position(|w| w == NEEDLE) {
-            let pos = start + rel;
-            let mut i = pos + NEEDLE.len();
-            while i < self.tail.len() && self.tail[i].is_ascii_whitespace() {
-                i += 1;
+        if n == 0 {
+            // End of stream: the usage block is the last thing sent. Fire once
+            // with whatever both counters resolved to (either may be absent).
+            if let Some(f) = self.on_done.take() {
+                f(self.prompt, self.cached);
             }
-            let mut j = i;
-            while j < self.tail.len() && self.tail[j].is_ascii_digit() {
-                j += 1;
-            }
-            // Only accept a complete integer: the digit run must be terminated
-            // by a delimiter, not merely the end of what we have read so far.
-            if j > i && j < self.tail.len() {
-                if let Ok(s) = std::str::from_utf8(&self.tail[i..j]) {
-                    if let Ok(v) = s.parse::<u64>() {
-                        if let Some(f) = self.on_hit.take() {
-                            f(v);
-                        }
-                    }
-                }
-            }
+            return Ok(0);
         }
-        // The usage block sits at the very end of the stream; bound the window.
+        self.tail.extend_from_slice(&buf[..n]);
         if self.tail.len() > 64 * 1024 {
-            let drain = self.tail.len() - 1024;
+            let drain = self.tail.len() - 4096;
             self.tail.drain(..drain);
+        }
+        // The usage block sits at the very end of the stream; only look at the
+        // trailing window, and stop scanning once a counter is known.
+        let from = self.tail.len().saturating_sub(4096);
+        let window = &self.tail[from..];
+        if self.prompt.is_none() {
+            self.prompt = grab_counter(window, b"\"prompt_tokens\":");
+        }
+        if self.cached.is_none() {
+            self.cached = grab_counter(window, b"\"cached_tokens\":");
         }
         Ok(n)
     }
@@ -2347,21 +2378,46 @@ fn forward_llm(
                     let s = s.clone();
                     Box::new(CacheHitReader::new(
                         body_reader,
-                        Box::new(move |cached: u64| {
-                            if let Some(cell) = &capture_cached {
-                                *cell.lock().unwrap() = Some(cached);
+                        Box::new(move |prompt: Option<u64>, cached: Option<u64>| {
+                            if let Some(c) = cached {
+                                if let Some(cell) = &capture_cached {
+                                    *cell.lock().unwrap() = Some(c);
+                                }
                             }
-                            if cached > 0 {
+                            let (Some(p), Some(c)) = (prompt, cached) else {
+                                return;
+                            };
+                            if p < DIVERGENCE_MIN_PROMPT {
+                                return;
+                            }
+                            let reused = c as f64 / p as f64;
+                            if let Some(cell) = &capture_cached {
+                                *cell.lock().unwrap() = Some(c);
+                            }
+                            if reused >= DIVERGENCE_REUSE_RATIO {
+                                // Healthy prefix reuse: clear any pending restore.
                                 if sh.ram_miss.lock().unwrap().remove(&s) {
                                     eprintln!(
-                                        "  ramcheck: '{}' — RAM hit restored (cached={}), disk swap stays off",
-                                        s, cached
+                                        "  ramcheck: '{}' — cache reuse restored (cached={}/{}), restore flag cleared",
+                                        s, c, p
                                     );
                                 }
-                            } else if ram_skipped && sh.ram_miss.lock().unwrap().insert(s.clone()) {
+                                return;
+                            }
+                            // This request re-evaluated most of its own prompt:
+                            // either a skipped disk swap missed, or the slot's
+                            // checkpoints were clobbered by a divergent request
+                            // (a title/aux call under the same session id). Either
+                            // way the in-slot KV is not trustworthy for this
+                            // session, so the next request must restore from disk.
+                            if sh.ram_miss.lock().unwrap().insert(s.clone()) {
                                 eprintln!(
-                                    "  ramcheck: '{}' — RAM skip caused a full re-prefill, disk swap forced next time",
-                                    s
+                                    "  divergence: '{}' re-evaluated {} of {} tokens ({:.0}% reuse{}) — disk restore forced for the next request",
+                                    s,
+                                    p - c,
+                                    p,
+                                    reused * 100.0,
+                                    if ram_skipped { ", disk swap was skipped" } else { "" }
                                 );
                             }
                         }),
