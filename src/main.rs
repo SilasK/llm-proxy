@@ -132,6 +132,15 @@ fn default_max_concurrent() -> usize {
     1
 }
 
+/// Offload target for title-generation prompts (see `is_title_request`).
+#[derive(Debug, Deserialize, Clone)]
+struct TitlegenConfig {
+    /// Full OpenAI-compatible endpoint, e.g. `http://127.0.0.1:11434/v1/chat/completions`.
+    url: String,
+    /// Model name to send there (rewritten into the forwarded body).
+    model: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct AppConfig {
     default_model: String,
@@ -165,6 +174,10 @@ struct AppConfig {
     /// never swap. Enable when snapshots are cheap relative to a re-prefill.
     #[serde(default)]
     slot_swap_always: bool,
+    /// Answer title-generation prompts with a small local model instead of
+    /// forwarding them to the GPU backend. See `is_title_request`.
+    #[serde(default)]
+    titlegen: Option<TitlegenConfig>,
     #[serde(default)]
     llama_server_bin: String,
     /// Disk slot-save retention: delete snapshot files older than this (default
@@ -2512,10 +2525,100 @@ fn forward_buffered(
 // LLM request handling
 // ---------------------------------------------------------------------------
 
+/// OpenCode's hidden `title` agent sends a distinctive maintenance prompt: a
+/// system message starting "You name conversations so the user can find them
+/// later…" and a user message ending "Reply with only the title." — and it
+/// carries **no tools**, unlike any real agent turn (12+ tool schemas).
+/// Matching both markers keeps false positives out.
+fn is_title_request(body: &[u8]) -> bool {
+    fn has(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+    let marked = has(body, b"You name conversations")
+        || has(body, b"Reply with only the title");
+    if !marked {
+        return false;
+    }
+    // A normal turn always attaches tool definitions.
+    !has(body, b"\"tools\":[{\"type\":")
+}
+
+/// Answer a title-generation request from the configured small local model.
+/// Never touches the backend slot, the scheduler or the in-flight accounting.
+fn forward_titlegen(
+    cfg: &TitlegenConfig,
+    request: tiny_http::Request,
+    body: &[u8],
+    sid: Option<&str>,
+) {
+    let started = Instant::now();
+    let (out_body, _) = rewrite_body_model(body, &cfg.model, None);
+    let resp = ureq::post(&cfg.url)
+        .set("Content-Type", "application/json")
+        .send_bytes(&out_body);
+    match resp {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => {
+            let status = r.status();
+            let ct = r
+                .header("content-type")
+                .unwrap_or("application/json")
+                .to_string();
+            let mut hdrs: Vec<Header> = Vec::new();
+            if let Ok(h) = Header::from_bytes("Content-Type", ct) {
+                hdrs.push(h);
+            }
+            let reader = r.into_reader();
+            let response = Response::new(StatusCode(status as u16), hdrs, reader, None, None);
+            let _ = request.respond(response);
+            eprintln!(
+                "  titlegen -> {} model={} (status {}, {}ms) session '{}'",
+                cfg.url,
+                cfg.model,
+                status,
+                started.elapsed().as_millis(),
+                sid.unwrap_or("-")
+            );
+        }
+        Err(e) => {
+            eprintln!(
+                "  titlegen -> {} failed after {}ms: {} — falling through to 502",
+                cfg.url,
+                started.elapsed().as_millis(),
+                e
+            );
+            respond_error(
+                request,
+                502,
+                "upstream_error",
+                &format!("title model error: {}", e),
+                None,
+            );
+        }
+    }
+}
+
 fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
     let mut request = request;
     let mut body = Vec::new();
     let _ = request.as_reader().read_to_end(&mut body);
+
+    // Title-generation offload: OpenCode's hidden `title` agent runs under the
+    // session's own model, sending a *divergent* prompt with the same
+    // X-Session-ID — which overwrites the slot's KV and checkpoints and makes
+    // the session's next real turn re-prefill. Those requests are answered by a
+    // small local model instead, so they never touch the backend slot at all.
+    if let Some(tg) = shared.config.titlegen.clone() {
+        if path.contains("chat/completions") && is_title_request(&body) {
+            let sid = request
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("X-Session-ID"))
+                .map(|h| h.value.as_str().trim().to_string())
+                .filter(|id| !id.is_empty());
+            forward_titlegen(&tg, request, &body, sid.as_deref());
+            return;
+        }
+    }
 
     let raw_model = extract_model(&body).unwrap_or_else(|| shared.config.default_model.clone());
     let key = match resolve_model_key(&shared.config, &raw_model) {
