@@ -39,6 +39,29 @@ use tiny_http::{Header, Method, Response, Server, StatusCode};
 const DIVERGENCE_MIN_PROMPT: u64 = 8192;
 const DIVERGENCE_REUSE_RATIO: f64 = 0.5;
 
+/// Outcome of the divergence guard for one response, given whether a disk
+/// snapshot was restored for it and whether that snapshot is already known to
+/// be unusable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterDivergence {
+    /// The restore was applied to this request and still missed (or the
+    /// snapshot was already known bad). Never replay the snapshot: keep the
+    /// live slot state, which this request just rebuilt correctly, so the next
+    /// turn can continue in place instead of paying another full re-prefill.
+    DropSnapshot,
+    /// The in-slot KV is not this session's continuation, but the snapshot is
+    /// still good: skip the save and restore it on the next request.
+    ForceRestore,
+}
+
+fn after_divergence(restored_here: bool, snapshot_bad: bool) -> AfterDivergence {
+    if restored_here || snapshot_bad {
+        AfterDivergence::DropSnapshot
+    } else {
+        AfterDivergence::ForceRestore
+    }
+}
+
 const SSE_KEEPALIVE_SECS: Duration = Duration::from_secs(15);
 /// SSE comment line repeated until the payload exceeds the encoder's 8 KiB
 /// buffer (clients ignore `:` comment lines, so this is protocol-safe).
@@ -164,6 +187,23 @@ struct AppConfig {
     /// which the client does not retry.
     #[serde(default = "default_sched_hold_ms")]
     sched_hold_ms: u64,
+    /// How long a client-declared priority lane sticks to a session (renewed on
+    /// every request that declares it). After this the session falls back to
+    /// normal, so a forgotten `/priority` flag cannot pin the box forever.
+    #[serde(default = "default_priority_ttl_secs")]
+    priority_ttl_secs: u64,
+    /// Warm-spot lease for high-priority sessions: an interactive session keeps
+    /// its KV between turns for longer than normal traffic.
+    #[serde(default = "default_lease_high_secs")]
+    lease_high_secs: u64,
+    /// Warm-spot lease for background sessions: batch work gives the slot back
+    /// quickly.
+    #[serde(default = "default_lease_background_secs")]
+    lease_background_secs: u64,
+    /// A background request waiting this long is promoted to normal once, so
+    /// batch work cannot be starved forever by an always-busy interactive set.
+    #[serde(default = "default_starvation_secs")]
+    starvation_secs: u64,
     /// Force the disk save/restore on every session switch instead of trusting
     /// llama.cpp's RAM prompt cache ("RAM-warm skip"). On hybrid/recurrent
     /// models the RAM path has no non-checkpoint fallback, and a slot overwritten
@@ -213,6 +253,18 @@ fn default_max_sessions() -> usize {
 /// `hold_ms`, keeps the fallback a retryable 503 instead of an edge timeout.
 fn default_sched_hold_ms() -> u64 {
     85_000
+}
+fn default_priority_ttl_secs() -> u64 {
+    300
+}
+fn default_lease_high_secs() -> u64 {
+    300
+}
+fn default_lease_background_secs() -> u64 {
+    30
+}
+fn default_starvation_secs() -> u64 {
+    600
 }
 fn default_slot_retention_secs() -> u64 {
     7 * 24 * 3600
@@ -493,6 +545,61 @@ struct LoadRequest {
     key: Option<String>,
 }
 
+/// Session priority lane, declared per request by the client via
+/// `X-LLM-Priority: high|normal|background` (missing/unknown = normal).
+///
+/// Ordering matters: a lane may only evict a session in the same or a weaker
+/// lane (`High < Normal < Background`), so an interactive turn never waits
+/// behind a batch job, while a batch job can never push an interactive session
+/// out of its warm spot. It is deliberately an enum, not a free number: a
+/// numeric scale invites every client to send 0 and makes eviction between
+/// equal values arbitrary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Priority {
+    High,
+    Normal,
+    Background,
+}
+
+impl Priority {
+    fn as_str(self) -> &'static str {
+        match self {
+            Priority::High => "high",
+            Priority::Normal => "normal",
+            Priority::Background => "background",
+        }
+    }
+}
+
+fn parse_priority(value: Option<&str>) -> Priority {
+    match value.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "high" | "interactive" => Priority::High,
+        "background" | "low" | "batch" => Priority::Background,
+        _ => Priority::Normal,
+    }
+}
+
+/// Per-lane lease and starvation policy, resolved once per request from the
+/// global config.
+struct LanePolicy {
+    high: Duration,
+    normal: Duration,
+    background: Duration,
+    /// A background request waiting this long is promoted to normal once, so a
+    /// permanently busy interactive set cannot starve batch work forever.
+    starvation: Duration,
+}
+
+impl LanePolicy {
+    fn lease(&self, lane: Priority) -> Duration {
+        match lane {
+            Priority::High => self.high,
+            Priority::Normal => self.normal,
+            Priority::Background => self.background,
+        }
+    }
+}
+
 /// Session scheduler state for the serial (`llamacpp`, max_concurrent <= 1)
 /// slot. Caps the number of warm sessions so their KV caches survive, and
 /// gives a waiting outsider escalating 503 backoff until a spot frees.
@@ -504,6 +611,13 @@ struct SchedState {
     /// Non-admitted sessions that collided, in arrival order (escalation rank).
     /// Cleared when a session is admitted; drives the Retry-After backoff.
     outsiders: Vec<String>,
+    /// Lane per session (last declared). Kept across evictions so an evicted
+    /// high session is re-admitted ahead of normal traffic.
+    lanes: HashMap<String, Priority>,
+    /// First time each session was denied a warm spot; drives the background
+    /// starvation promotion.
+    outsider_since: HashMap<String, Instant>,
+
     /// Sessions that must NEVER be 503'd again — anyone ever admitted (or
     /// already told to wait once). Sticky across evictions/admissions (cleared
     /// only on idle unload), so a returning previously-warm session is HELD on
@@ -514,6 +628,11 @@ struct SchedState {
     /// Session id of the request currently executing in the serial slot. It is
     /// protected from eviction even if its lease lapses mid-stream.
     current: Option<String>,
+    /// True per session that is a subagent *child* (`x-opencode-parent-session-id`
+    /// present). A child may never evict a root session, so a parent that spawned
+    /// subagents keeps at least one warm spot while the family runs; roots are
+    /// preferred victims when a child needs a spot.
+    child: HashMap<String, bool>,
 }
 
 impl Default for SchedState {
@@ -522,8 +641,11 @@ impl Default for SchedState {
             admitted: Vec::new(),
             last_active: HashMap::new(),
             outsiders: Vec::new(),
+            lanes: HashMap::new(),
+            outsider_since: HashMap::new(),
             seen: Vec::new(),
             current: None,
+            child: HashMap::new(),
         }
     }
 }
@@ -545,7 +667,17 @@ impl Default for SchedState {
 /// we do not know what is in the slot, so we never blindly restore over it.
 struct SlotSwap {
     /// Session id whose KV currently occupies the serial slot (None = unknown).
+    /// This is the *scheduling* id (`X-Session-ID`), i.e. the parent for a
+    /// subagent family, so sibling switches stay free (no save/restore).
     owner: Option<String>,
+    /// Conversation whose KV currently occupies the slot
+    /// (`x-opencode-session-id`, falling back to the scheduling id). Snapshot
+    /// files are per conversation, so a subagent can never overwrite its
+    /// parent's state.
+    conv: Option<String>,
+    /// True when `conv` belongs to a *root* (parent) conversation. A child
+    /// taking the slot from its parent saves the parent's state first.
+    conv_root: bool,
     /// True when the slot is known to be empty (fresh spawn, or after a kill).
     empty: bool,
 }
@@ -554,6 +686,8 @@ impl Default for SlotSwap {
     fn default() -> Self {
         SlotSwap {
             owner: None,
+            conv: None,
+            conv_root: true,
             empty: true,
         }
     }
@@ -591,6 +725,10 @@ struct Shared {
     // Woken when scheduler state changes (admissions, evictions, stream
     // completions) so a held outsider re-checks for a free warm spot.
     sched_cv: Condvar,
+    /// Sticky priority lane per session, with the time it was last declared.
+    /// Client-controlled (`X-LLM-Priority`), decays to normal after
+    /// `priority_ttl_secs`. Cleared with the scheduler on idle unload.
+    priority: Mutex<HashMap<String, (Priority, Instant)>>,
     // Which session's KV currently occupies the serial llama-server slot
     // (`-np 1`, single slot). Drives disk save/restore on session switches.
     slot_swap: Mutex<SlotSwap>,
@@ -609,6 +747,22 @@ struct Shared {
     /// (`cached_tokens == 0`). They always get the disk guarantee again until a
     /// later request shows a RAM hit.
     ram_miss: Mutex<HashSet<String>>,
+    /// Sessions whose disk snapshot was just restored into the slot for the
+    /// request now in flight. Consumed once at the end of that response: if the
+    /// request *still* re-evaluated its whole prompt, the snapshot cannot match
+    /// this client's history at all (see `snapshot_bad`).
+    restore_applied: Mutex<HashSet<String>>,
+    /// Sessions whose snapshot was proven unable to match the client's history
+    /// (a restore was applied and the request still re-evaluated everything).
+    /// Replaying such a snapshot is pure loss: it overwrites the slot's correct
+    /// KV with a state the prompt can never extend, so the next request pays
+    /// another full re-prefill and re-arms the guard — one production session
+    /// did 88 of those in five hours. While a session is listed here we never
+    /// restore it, we always allow its slot to be saved (so the file gets
+    /// rewritten with the slot's real state), and a later divergence is served
+    /// from the live slot instead of a guaranteed-miss restore. The entry is
+    /// cleared once a save refreshes the snapshot.
+    snapshot_bad: Mutex<HashSet<String>>,
     /// For multi-slot (`max_concurrent > 1`) models: stable session id -> (slot,
     /// last-touched) pinning. llama.cpp otherwise routes by longest-common-prefix,
     /// so sessions that share a long system prompt collapse onto ONE slot,
@@ -744,6 +898,8 @@ fn reconcile_backends(shared: &Shared) {
                     // so the swap logic never blindly restores over it.
                     *shared.slot_swap.lock().unwrap() = SlotSwap {
                         owner: None,
+                        conv: None,
+                        conv_root: true,
                         empty: false,
                     };
                     // Adopted backend: slot contents are unknown (possibly warm)
@@ -1148,9 +1304,12 @@ fn idle_main(shared: Arc<Shared>) {
             sc.admitted.clear();
             sc.last_active.clear();
             sc.outsiders.clear();
+            sc.lanes.clear();
+            sc.outsider_since.clear();
             sc.seen.clear();
             sc.current = None;
             drop(sc);
+            shared.priority.lock().unwrap().clear();
             // Next load spawns an empty slot.
             *shared.slot_swap.lock().unwrap() = SlotSwap::default();
             reset_slot_state(&shared, true);
@@ -1181,15 +1340,20 @@ fn sched_admit(
     sched: &mut SchedState,
     sid: &str,
     max_sessions: usize,
-    lease: Duration,
+    lane: Priority,
+    policy: &LanePolicy,
+    is_root: bool,
 ) -> (bool, u64) {
     let now = Instant::now();
+    sched.lanes.insert(sid.to_string(), lane);
+    sched.child.insert(sid.to_string(), !is_root);
 
     if let Some(pos) = sched.admitted.iter().position(|s| s == sid) {
         sched.admitted.remove(pos);
         sched.admitted.insert(0, sid.to_string());
         sched.last_active.insert(sid.to_string(), now);
         sched.outsiders.retain(|s| s != sid);
+        sched.outsider_since.remove(sid);
         mark_seen(sched, sid);
         return (true, 0);
     }
@@ -1198,35 +1362,91 @@ fn sched_admit(
         sched.admitted.insert(0, sid.to_string());
         sched.last_active.insert(sid.to_string(), now);
         sched.outsiders.retain(|s| s != sid);
+        sched.outsider_since.remove(sid);
         mark_seen(sched, sid);
         return (true, 0);
     }
 
-    // Full: evict the least-recently-active admitted session whose lease has
-    // lapsed and which is not currently streaming. The current session is
-    // protected even if its lease lapses mid-stream.
+    // Starvation guard: a background request that has waited long enough is
+    // treated as normal for this decision, so an always-busy interactive set
+    // cannot starve batch work forever. The declared lane is unchanged.
+    let mut effective = lane;
+    if effective == Priority::Background {
+        if let Some(since) = sched.outsider_since.get(sid) {
+            if now.saturating_duration_since(*since) >= policy.starvation {
+                effective = Priority::Normal;
+                eprintln!(
+                    "  sched: '{}' background promoted to normal after {}s of waiting",
+                    sid,
+                    policy.starvation.as_secs()
+                );
+            }
+        }
+    }
+
+    // Full: evict the weakest admitted session whose own lane lease has lapsed
+    // and which is not currently streaming. A lane may only evict the same or a
+    // weaker lane (High < Normal < Background): high never yields to normal or
+    // background, background only displaces background.
+    //
+    // Subagent children form a second, structural tier below the roots: a child
+    // never evicts a root (the parent keeps its warm spot while its subagents
+    // run), and a root always prefers a child as its victim. Otherwise the lane
+    // and lease rules are unchanged.
+    let incoming_child = *sched.child.get(sid).unwrap_or(&false);
     let current = sched.current.as_deref();
-    if let Some(pos) = sched.admitted.iter().rposition(|s| {
-        Some(s.as_str()) != current
-            && sched
-                .last_active
-                .get(s)
-                .map_or(true, |t| now.saturating_duration_since(*t) >= lease)
-    }) {
+    let mut best: Option<(usize, Priority, Instant, bool)> = None;
+    for (pos, s) in sched.admitted.iter().enumerate() {
+        if Some(s.as_str()) == current {
+            continue;
+        }
+        let cand_child = *sched.child.get(s).unwrap_or(&false);
+        if !cand_child && incoming_child {
+            continue;
+        }
+        let cand_lane = *sched.lanes.get(s).unwrap_or(&Priority::Normal);
+        if cand_lane < effective {
+            continue;
+        }
+        let last = sched.last_active.get(s).copied().unwrap_or(now);
+        if now.saturating_duration_since(last) < policy.lease(cand_lane) {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((_, bl, bt, bc)) => {
+                if cand_child != bc {
+                    cand_child
+                } else {
+                    cand_lane > bl || (cand_lane == bl && last < bt)
+                }
+            }
+        };
+        if better {
+            best = Some((pos, cand_lane, last, cand_child));
+        }
+    }
+    if let Some((pos, cand_lane, _, _)) = best {
         let evicted = sched.admitted.remove(pos);
         sched.last_active.remove(&evicted);
         sched.admitted.insert(0, sid.to_string());
         sched.last_active.insert(sid.to_string(), now);
         sched.outsiders.retain(|s| s != sid);
+        sched.outsider_since.remove(sid);
         mark_seen(sched, sid);
         eprintln!(
-            "  sched: evicted '{}' (idle past lease), admitted '{}'",
-            evicted, sid
+            "  sched: evicted '{}' (prio {}, idle past lease), admitted '{}' (prio {})",
+            evicted,
+            cand_lane.as_str(),
+            sid,
+            lane.as_str()
         );
         return (true, 0);
     }
 
-    // Deny: register the outsider, escalate Retry-After by arrival rank.
+    // Deny: register the outsider (and the first denial time, for the
+    // starvation guard), escalate Retry-After by arrival rank.
+    sched.outsider_since.entry(sid.to_string()).or_insert(now);
     let rank = match sched.outsiders.iter().position(|s| s == sid) {
         Some(pos) => pos + 1,
         None => {
@@ -1261,9 +1481,39 @@ fn renew_session(shared: &Shared, sid: &str) {
     shared.sched_cv.notify_all();
 }
 
+/// Record a client-declared priority lane for a session and drop entries older
+/// than the TTL, so the map cannot grow without bound.
+fn note_priority(shared: &Shared, sid: &str, lane: Priority) {
+    let ttl = Duration::from_secs(shared.config.priority_ttl_secs);
+    let mut m = shared.priority.lock().unwrap();
+    m.retain(|_, (_, since)| since.elapsed() < ttl);
+    m.insert(sid.to_string(), (lane, Instant::now()));
+}
+
+/// Current lane for a session: the last declared one while the TTL holds,
+/// otherwise normal.
+fn priority_for(shared: &Shared, sid: &str) -> Priority {
+    let ttl = Duration::from_secs(shared.config.priority_ttl_secs);
+    let m = shared.priority.lock().unwrap();
+    match m.get(sid) {
+        Some((lane, since)) if since.elapsed() < ttl => *lane,
+        _ => Priority::Normal,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HTTP helpers
 // ---------------------------------------------------------------------------
+
+/// Case-insensitive request-header lookup, trimmed, empty values dropped.
+fn header_value(request: &tiny_http::Request, name: &'static str) -> Option<String> {
+    request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv(name))
+        .map(|h| h.value.as_str().trim().to_string())
+        .filter(|v| !v.is_empty())
+}
 
 /// Sanitize a session id into a safe filename stem (no path separators).
 fn slot_stem(sid: &str) -> String {
@@ -1285,11 +1535,14 @@ fn slot_stem(sid: &str) -> String {
 /// `slot_save_path`. Survives idle unload / proxy restart clearing the
 /// scheduler's in-RAM `seen` set, so a returning previously-warm session is
 /// still recognized as warm and never 503'd.
-fn session_has_disk_state(model: &ModelConfig, sid: &str) -> bool {
+fn session_has_disk_state(model: &ModelConfig, sid: &str, conv: Option<&str>) -> bool {
     let Some(dir) = &model.slot_save_path else {
         return false;
     };
-    Path::new(dir).join(format!("{}.bin", slot_stem(sid))).exists()
+    let has = |key: &str| Path::new(dir).join(format!("{}.bin", slot_stem(key))).exists();
+    // Conversations own the snapshots; fall back to the scheduling id for
+    // clients that do not send a per-conversation id.
+    conv.is_some_and(has) || has(sid)
 }
 
 /// `--cache-ram <MiB>` parsed from a model's llama-server flags, or None when
@@ -1492,22 +1745,28 @@ fn maybe_swap_slot_multi(shared: &Shared, model: &ModelConfig, sid: &str, slot_i
     };
 
     let snapshot = Path::new(dir).join(format!("{}.bin", slot_stem(sid)));
+    // A snapshot already proven not to match this client's history is never
+    // replayed (see `snapshot_bad`).
+    let restorable =
+        snapshot.exists() && !shared.snapshot_bad.lock().unwrap().contains(sid);
     let plan = plan_swap(
         prev.as_deref(),
         prev_dirty,
         prev_empty,
         sid,
-        snapshot.exists(),
+        restorable,
     );
 
     if let Some(ref p) = plan.save_prev {
         let fname = format!("{}.bin", slot_stem(p));
         eprintln!("  slotsync: evict '{}' -> {} (slot {})", p, fname, slot_id);
         slot_save_restore_id(port, slot_id, "save", &fname);
+        shared.snapshot_bad.lock().unwrap().remove(p.as_str());
     }
     if plan.restore {
         eprintln!("  slotsync: restore '{}' into slot {}", sid, slot_id);
         slot_save_restore_id(port, slot_id, "restore", &format!("{}.bin", slot_stem(sid)));
+        shared.restore_applied.lock().unwrap().insert(sid.to_string());
     }
 
     let mut occ = shared.slot_occ.lock().unwrap();
@@ -1549,7 +1808,22 @@ fn save_all_slots(shared: &Shared, model: &ModelConfig, port: u16) {
 /// RAM prompt cache, in which case the disk round-trip is skipped and llama.cpp
 /// serves the switch from RAM. Returns true when the disk swap was skipped.
 /// No-op (returns false) unless the model has `slot_save_path` configured.
-fn maybe_swap_slot(shared: &Shared, model: &ModelConfig, sid: &str, port: u16) -> bool {
+///
+/// `sid` is the scheduling key (`X-Session-ID`, the parent for a subagent
+/// family); `conv` is the conversation key (`x-opencode-session-id`) used for
+/// the snapshot filename. Sharing `sid` keeps sibling subagent switches free
+/// (no disk round-trip, the RAM cache serves them), while per-conversation
+/// files mean a subagent can never overwrite its parent's saved KV. One extra
+/// rule makes that airtight: when a child takes the slot from its *parent*, the
+/// parent's state is saved first (rare: once per parent turn).
+fn maybe_swap_slot(
+    shared: &Shared,
+    model: &ModelConfig,
+    sid: &str,
+    conv: Option<&str>,
+    is_root: bool,
+    port: u16,
+) -> bool {
     let Some(dir) = &model.slot_save_path else {
         return false;
     };
@@ -1557,17 +1831,22 @@ fn maybe_swap_slot(shared: &Shared, model: &ModelConfig, sid: &str, port: u16) -
         return false;
     }
 
-    let stem = slot_stem(sid);
+    let conv = conv.unwrap_or(sid);
+    let stem = slot_stem(conv);
     let snapshot = Path::new(dir).join(format!("{}.bin", stem));
 
-    // Claim the slot for this session and read who previously owned it.
-    let (prev, slot_empty) = {
+    // Claim the slot for this session/conversation, and read what it held.
+    let (prev, prev_conv, prev_root, slot_empty) = {
         let mut sw = shared.slot_swap.lock().unwrap();
         let p = sw.owner.clone();
+        let pc = sw.conv.clone();
+        let pr = sw.conv_root;
         let e = sw.empty;
         sw.owner = Some(sid.to_string());
+        sw.conv = Some(conv.to_string());
+        sw.conv_root = is_root;
         sw.empty = false;
-        (p, e)
+        (p, pc, pr, e)
     };
 
     // RAM-warm switch: skip the disk round-trip when the incoming session and
@@ -1580,7 +1859,7 @@ fn maybe_swap_slot(shared: &Shared, model: &ModelConfig, sid: &str, port: u16) -
         let r = shared.ram_ready.lock().unwrap();
         r.contains(sid) && prev.as_deref().map(|p| r.contains(p)).unwrap_or(false)
     };
-    let disowned = shared.ram_miss.lock().unwrap().contains(sid);
+    let disowned = shared.ram_miss.lock().unwrap().contains(conv);
     if !shared.config.slot_swap_always
         && !slot_empty
         && ready
@@ -1595,52 +1874,75 @@ fn maybe_swap_slot(shared: &Shared, model: &ModelConfig, sid: &str, port: u16) -
         return true;
     }
 
-    // The slot currently holds `prev`'s KV (a different session): snapshot it
-    // before restoring `sid` overwrites the slot. `had_prev` only counts a
-    // *different* session — consecutive requests of the same session must not
-    // self-restore, since a restore clears the slot's in-RAM context
-    // checkpoints (forcing a full re-prefill on hybrid-recurrent models).
+    // `had_prev` counts only a *different session*: consecutive requests of the
+    // same session must not self-restore, since a restore clears the slot's
+    // in-RAM context checkpoints (forcing a full re-prefill on hybrid-recurrent
+    // models). A different *conversation* of the same session is a sibling
+    // subagent: normally it inherits the slot for free from the RAM cache, but
+    // if the one leaving is the parent (root) its state is saved first so the
+    // child cannot overwrite it.
     let had_prev = prev.as_deref().is_some_and(|p| p != sid);
+    let parent_leaving = prev.as_deref() == Some(sid)
+        && prev_conv.as_deref().is_some_and(|c| c != conv)
+        && prev_root;
     // A request from the *same* session can still leave the slot untrustworthy:
     // a divergent prompt (title/aux call) overwrites the KV and its checkpoints,
     // so the session's own continuation is no longer extendable in place. The
-    // divergence guard marks that session; honour it with a disk restore.
+    // divergence guard marks that conversation; honour it with a disk restore.
     let forced_restore = prev.as_deref() == Some(sid)
-        && shared.ram_miss.lock().unwrap().remove(sid);
+        && shared.ram_miss.lock().unwrap().remove(conv);
     let swap_start = Instant::now();
-    if let Some(ref prev) = prev {
-        if prev != sid {
-            // The outgoing owner's in-slot KV is worthless if its last request
-            // diverged (title/aux call, undo, edited message): saving it would
-            // replace a good snapshot with garbage. Keep the snapshot and let
-            // the session restore it on its next request.
-            if shared.divergent.lock().unwrap().contains(prev) {
+    if had_prev || parent_leaving {
+        // The outgoing conversation's in-slot KV is worthless if its last
+        // request diverged (title/aux call, undo, edited message): saving it
+        // would replace a good snapshot with garbage. Keep the snapshot and let
+        // that conversation restore it on its next request.
+        let leaving = prev_conv.clone().or_else(|| prev.clone());
+        if let Some(ref leaving) = leaving {
+            if shared.divergent.lock().unwrap().contains(leaving) {
                 eprintln!(
                     "  slotswap: '{}' — slot holds a divergent prompt, keeping its snapshot",
-                    prev
+                    leaving
                 );
             } else {
-                slot_save_restore(port, "save", &format!("{}.bin", slot_stem(prev)));
+                slot_save_restore(port, "save", &format!("{}.bin", slot_stem(leaving)));
+                // The slot's real state is on disk again: whatever made the old
+                // snapshot unusable no longer applies.
+                shared.snapshot_bad.lock().unwrap().remove(leaving.as_str());
             }
         }
     }
 
-    // Restore `sid`'s state if we have a snapshot for it and the slot is empty
-    // (fresh spawn / post-kill) or was just saved (a different session was in
-    // the slot). Never restore over an unknown/adopted slot.
-    let restored = snapshot.exists() && (slot_empty || had_prev || forced_restore);
+    // Restore this conversation's state if we have a snapshot for it and the
+    // slot is empty (fresh spawn / post-kill) or was just saved (a different
+    // session or the parent was in the slot). Never restore over an
+    // unknown/adopted slot, and never replay a snapshot that already failed to
+    // match this client's history: that only overwrites the slot's
+    // freshly-prefilled (correct) KV and buys another full re-prefill.
+    let bad_snapshot = shared.snapshot_bad.lock().unwrap().contains(conv);
+    let restored = !bad_snapshot
+        && snapshot.exists()
+        && (slot_empty || had_prev || parent_leaving || forced_restore);
     if restored {
         slot_save_restore(port, "restore", &format!("{}.bin", stem));
-        shared.divergent.lock().unwrap().remove(sid);
+        shared.divergent.lock().unwrap().remove(conv);
+        // One shot: the response decides whether the restore actually matched.
+        shared.restore_applied.lock().unwrap().insert(conv.to_string());
     }
-    if had_prev || forced_restore {
+    if had_prev || parent_leaving || forced_restore {
         eprintln!(
-            "  slotswap: '{}' — disk swap {}ms (restored={}, forced={}, divergence_guard={})",
+            "  slotswap: '{}'{} — disk swap {}ms (restored={}, forced={}, divergence_guard={}, parent_keep={})",
             sid,
+            if conv == sid {
+                String::new()
+            } else {
+                format!(" conv '{}'", conv)
+            },
             swap_start.elapsed().as_millis(),
             restored,
             shared.config.slot_swap_always,
-            forced_restore
+            forced_restore,
+            parent_leaving
         );
     }
 
@@ -1656,14 +1958,21 @@ fn save_current_slot(shared: &Shared, model: &ModelConfig, port: u16) {
     let Some(dir) = &model.slot_save_path else {
         return;
     };
-    let owner = shared.slot_swap.lock().unwrap().owner.clone();
+    let (owner, conv) = {
+        let sw = shared.slot_swap.lock().unwrap();
+        (sw.owner.clone(), sw.conv.clone())
+    };
     let Some(owner) = owner else {
         return;
     };
+    let conv = conv.unwrap_or_else(|| owner.clone());
     if !Path::new(dir).is_dir() {
         return;
     }
-    slot_save_restore(port, "save", &format!("{}.bin", slot_stem(&owner)));
+    slot_save_restore(port, "save", &format!("{}.bin", slot_stem(&conv)));
+    // The snapshot now matches the slot, so a previous "cannot match this
+    // client's history" verdict no longer holds.
+    shared.snapshot_bad.lock().unwrap().remove(&conv);
 }
 
 /// Prune the disk slot-save directory: drop snapshots older than
@@ -2267,6 +2576,10 @@ fn forward_llm(
     canonical: &str,
     port: u16,
     session: Option<String>,
+    // Snapshot/conversation key for the divergence bookkeeping
+    // (`x-opencode-session-id` when the client sends one, else the session id).
+    snap: Option<String>,
+    priority: Priority,
     ram_skipped: bool,
     claim: Option<SlotClaim>,
 ) {
@@ -2325,9 +2638,10 @@ fn forward_llm(
     } else {
         format!(" desc=\"{}\"", desc)
     };
+    let prio_tag = format!(" prio={}", priority.as_str());
     eprintln!(
-        "  fwd[{}] -> {} (model {}){}{}",
-        method, backend_url, key, sid_tag, desc_tag
+        "  fwd[{}] -> {} (model {}){}{}{}",
+        method, backend_url, key, sid_tag, prio_tag, desc_tag
     );
 
     // Optional raw capture (env `LLM_PROXY_CAPTURE_DIR`). The request body is
@@ -2403,13 +2717,18 @@ fn forward_llm(
             // remember the session so the next request uses the disk guarantee;
             // a later hit clears it. Always wrapped so recovery is observed even
             // while a session is on the forced-disk path.
-            let body_reader: Box<dyn Read + Send> = match &session {
+            let body_reader: Box<dyn Read + Send> = match &snap.clone().or_else(|| session.clone()) {
                 Some(s) => {
                     let sh = Arc::clone(&shared);
                     let s = s.clone();
                     Box::new(CacheHitReader::new(
                         body_reader,
                         Box::new(move |prompt: Option<u64>, cached: Option<u64>| {
+                            // Consume the one-shot marker immediately: it belongs
+                            // to *this* response, so it must never leak onto a
+                            // later one (no usage block, aborted stream, or a
+                            // prompt too small to judge).
+                            let restored_here = sh.restore_applied.lock().unwrap().remove(&s);
                             if let Some(c) = cached {
                                 if let Some(cell) = &capture_cached {
                                     *cell.lock().unwrap() = Some(c);
@@ -2440,19 +2759,50 @@ fn forward_llm(
                             // This request re-evaluated most of its own prompt:
                             // either a skipped disk swap missed, or the slot's
                             // checkpoints were clobbered by a divergent request
-                            // (a title/aux call under the same session id). Either
-                            // way the in-slot KV is not trustworthy for this
-                            // session, so the next request must restore from disk.
-                            sh.divergent.lock().unwrap().insert(s.clone());
-                            if sh.ram_miss.lock().unwrap().insert(s.clone()) {
-                                eprintln!(
-                                    "  divergence: '{}' re-evaluated {} of {} tokens ({:.0}% reuse{}) — disk restore forced for the next request",
-                                    s,
-                                    p - c,
-                                    p,
-                                    reused * 100.0,
-                                    if ram_skipped { ", disk swap was skipped" } else { "" }
-                                );
+                            // (a title/aux call under the same session id).
+                            //
+                            // If a restore was applied to this very request and
+                            // it *still* re-evaluated everything, the snapshot
+                            // simply does not match this client's history. Replaying
+                            // it on the next request only overwrites the correct KV
+                            // that this prefill just rebuilt, buying another full
+                            // re-prefill and re-arming the guard on every turn. Drop
+                            // the snapshot instead and keep the live slot state: the
+                            // next turn continues in place, and the file is rewritten
+                            // with the real state at the next save.
+                            let dropped = sh.snapshot_bad.lock().unwrap().contains(&s);
+                            match after_divergence(restored_here, dropped) {
+                                AfterDivergence::DropSnapshot => {
+                                    if !dropped {
+                                        sh.snapshot_bad.lock().unwrap().insert(s.clone());
+                                        eprintln!(
+                                            "  divergence: '{}' — restored snapshot still re-evaluated {} of {} tokens ({:.0}% reuse), dropped; keeping live slot state",
+                                            s,
+                                            p - c,
+                                            p,
+                                            reused * 100.0
+                                        );
+                                    }
+                                    sh.divergent.lock().unwrap().remove(&s);
+                                    sh.ram_miss.lock().unwrap().remove(&s);
+                                }
+                                AfterDivergence::ForceRestore => {
+                                    // The snapshot is untouched and still useful:
+                                    // the in-slot KV is not this session's
+                                    // continuation, so skip saving it and restore
+                                    // the snapshot on the next request.
+                                    sh.divergent.lock().unwrap().insert(s.clone());
+                                    if sh.ram_miss.lock().unwrap().insert(s.clone()) {
+                                        eprintln!(
+                                            "  divergence: '{}' re-evaluated {} of {} tokens ({:.0}% reuse{}) — disk restore forced for the next request",
+                                            s,
+                                            p - c,
+                                            p,
+                                            reused * 100.0,
+                                            if ram_skipped { ", disk swap was skipped" } else { "" }
+                                        );
+                                    }
+                                }
                             }
                         }),
                     ))
@@ -2662,12 +3012,41 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
     // Session id (X-Session-ID) drives the scheduler. Requests without one
     // bypass admission (they still serialize on the lock) and never claim a
     // warm spot.
-    let sid = request
+    //
+    // Two keys are in play for OpenCode v2:
+    //   * `X-Session-ID`        — the *affinity* id: for a subagent request this
+    //                             is deliberately the PARENT's id (upstream
+    //                             opencode#51923), so siblings pin to the same
+    //                             backend. Used for admission, leases and the
+    //                             slot owner, which keeps sibling switches free.
+    //   * `x-opencode-session-id` — the *conversation* id (child sessions carry
+    //                             their own). Used for the disk snapshot and the
+    //                             divergence bookkeeping, so a subagent can never
+    //                             overwrite its parent's saved KV.
+    // `x-opencode-parent-session-id` marks a subagent child.
+    let sid = header_value(&request, "X-Session-ID");
+    let is_root = header_value(&request, "x-opencode-parent-session-id").is_none();
+    let conv = header_value(&request, "x-opencode-session-id")
+        .or_else(|| sid.clone());
+
+    // Priority lane (`X-LLM-Priority: high|normal|background`). Client-declared
+    // and sticky per session for `priority_ttl_secs`; an absent header keeps the
+    // last declared lane until it decays. Missing/unknown value = normal.
+    let declared_priority = request
         .headers()
         .iter()
-        .find(|h| h.field.equiv("X-Session-ID"))
+        .find(|h| h.field.equiv("X-LLM-Priority"))
         .map(|h| h.value.as_str().trim().to_string())
-        .filter(|id| !id.is_empty());
+        .filter(|v| !v.is_empty());
+    let priority = match &sid {
+        Some(s) => {
+            if let Some(v) = declared_priority.as_deref() {
+                note_priority(&shared, s, parse_priority(Some(v)));
+            }
+            priority_for(&shared, s)
+        }
+        None => Priority::Normal,
+    };
 
     // llamacpp engine: a model with `max_concurrent > 1` (e.g. llama-server
     // `-np 2`) runs that many sessions simultaneously via a permit counter;
@@ -2687,12 +3066,17 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
     // loop re-queues it (an indefinite hold would trip the client headers timeout,
     // which is NOT retried and kills the request).
     let _serial = if model.engine == "llamacpp" && model.max_concurrent <= 1 {
-        let lease = Duration::from_secs(shared.config.lease_secs);
+        let policy = LanePolicy {
+            high: Duration::from_secs(shared.config.lease_high_secs),
+            normal: Duration::from_secs(shared.config.lease_secs),
+            background: Duration::from_secs(shared.config.lease_background_secs),
+            starvation: Duration::from_secs(shared.config.starvation_secs),
+        };
         if let Some(ref sid) = sid {
             // A session with a disk KV snapshot (it survived an idle unload /
             // proxy restart that cleared `seen`) is still warm and must never
             // get the newcomer 503.
-            let disk_warm = session_has_disk_state(&model, sid);
+            let disk_warm = session_has_disk_state(&model, sid, conv.as_deref());
             let mut sc = shared.sched.lock().unwrap();
             // Was this session already told to wait? `seen` is sticky: anyone
             // ever admitted (or already 503'd once) is held here, so a returning
@@ -2700,14 +3084,38 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
             let is_retry = sc.outsiders.iter().any(|s| s == sid)
                 || sc.seen.iter().any(|s| s == sid)
                 || disk_warm;
-            let (admit, retry) = sched_admit(&mut sc, sid, shared.config.max_sessions, lease);
-            if !admit && !is_retry {
+            let (admit, retry) =
+                sched_admit(&mut sc, sid, shared.config.max_sessions, priority, &policy, is_root);
+            // Background never holds: hand the slot back to the client's queue
+            // immediately so interactive turns are not delayed by batch work.
+            if !admit && priority == Priority::Background {
+                drop(sc);
+                eprintln!(
+                    "  reject[sched] 503 (session '{}' prio=background, warm set busy, retry {}s)",
+                    sid, retry
+                );
+                respond_503(
+                    request,
+                    format!(
+                        "Busy: background lane yields to interactive sessions. Retry in {}s.",
+                        retry
+                    ),
+                    retry,
+                );
+                return;
+            }
+            // High never gets the first-collision 503: it is always held, so an
+            // interactive turn waits for the slot instead of being bounced.
+            let holds_on_first = priority == Priority::High;
+            if !admit && !is_retry && !holds_on_first {
                 // First collision ever for a brand-new session: one immediate 503
                 // so the client knows the warm set is busy; retries are held below.
                 drop(sc);
                 eprintln!(
-                    "  reject[sched] 503 (session '{}' collides, retry {}s)",
-                    sid, retry
+                    "  reject[sched] 503 (session '{}' prio={} collides, retry {}s)",
+                    sid,
+                    priority.as_str(),
+                    retry
                 );
                 respond_503(
                     request,
@@ -2738,15 +3146,17 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                 while !admitted && hold_start.elapsed() < hold_cap {
                     let (guard, _) = shared.sched_cv.wait_timeout(sc, Duration::from_millis(250)).unwrap();
                     sc = guard;
-                    let (a, _) = sched_admit(&mut sc, sid, shared.config.max_sessions, lease);
+                    let (a, _) =
+                        sched_admit(&mut sc, sid, shared.config.max_sessions, priority, &policy, is_root);
                     admitted = a;
                 }
                 shared.sched_cv.notify_all();
                 drop(sc);
                 if !admitted {
                     eprintln!(
-                        "  reject[sched] 503 (session '{}' held {:.0}s, warm set still busy, retry {}s)",
+                        "  reject[sched] 503 (session '{}' prio={} held {:.0}s, warm set still busy, retry {}s)",
                         sid,
+                        priority.as_str(),
                         hold_cap.as_secs_f64(),
                         model.retry_secs
                     );
@@ -2764,8 +3174,9 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                 // client can hit the Cloudflare 524 (no bytes until we forward),
                 // so log how long the collision actually lasted.
                 eprintln!(
-                    "  sched: held '{}' {:.0}s, then admitted",
+                    "  sched: held '{}' (prio {}) {:.0}s, then admitted",
                     sid,
+                    priority.as_str(),
                     hold_start.elapsed().as_secs_f64()
                 );
             } else {
@@ -2849,7 +3260,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
     match decision {
         Decision::Serve(port) => {
             let ram_skipped = match sid.as_deref() {
-                Some(s) => maybe_swap_slot(&shared, &model, s, port),
+                Some(s) => maybe_swap_slot(&shared, &model, s, conv.as_deref(), is_root, port),
                 None => false,
             };
             forward_llm(
@@ -2861,6 +3272,8 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                 &canonical,
                 port,
                 sid.clone(),
+                conv.clone(),
+                priority,
                 ram_skipped,
                 claim,
             );
@@ -2886,7 +3299,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
             match wait_loaded(&shared, &key, model.port, hold) {
                 Ok(port) => {
                     let ram_skipped = match sid.as_deref() {
-                        Some(s) => maybe_swap_slot(&shared, &model, s, port),
+                        Some(s) => maybe_swap_slot(&shared, &model, s, conv.as_deref(), is_root, port),
                         None => false,
                     };
                     forward_llm(
@@ -2898,6 +3311,8 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                         &canonical,
                         port,
                         sid.clone(),
+                        conv.clone(),
+                        priority,
                         ram_skipped,
                         claim,
                     );
@@ -2936,7 +3351,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                     let sc = shared.sched.lock().unwrap();
                     sc.seen.iter().any(|x| x == s)
                         || sc.outsiders.iter().any(|x| x == s)
-                        || session_has_disk_state(&model, s)
+                        || session_has_disk_state(&model, s, conv.as_deref())
                 }
                 None => false,
             };
@@ -2945,7 +3360,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                 match wait_loaded(&shared, &key, model.port, hold) {
                     Ok(port) => {
                         let ram_skipped = match sid.as_deref() {
-                            Some(s) => maybe_swap_slot(&shared, &model, s, port),
+                            Some(s) => maybe_swap_slot(&shared, &model, s, conv.as_deref(), is_root, port),
                             None => false,
                         };
                         forward_llm(
@@ -2957,6 +3372,8 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                             &canonical,
                             port,
                             sid.clone(),
+                            conv.clone(),
+                            priority,
                             ram_skipped,
                             claim,
                         );
@@ -3042,9 +3459,12 @@ fn main() {
         llamacpp_lock: Mutex::new(()),
         sched: Mutex::new(SchedState::default()),
         sched_cv: Condvar::new(),
+        priority: Mutex::new(HashMap::new()),
         slot_swap: Mutex::new(SlotSwap::default()),
         ram_ready: Mutex::new(HashSet::new()),
         ram_miss: Mutex::new(HashSet::new()),
+        restore_applied: Mutex::new(HashSet::new()),
+        snapshot_bad: Mutex::new(HashSet::new()),
         divergent: Mutex::new(HashSet::new()),
         session_slots: Mutex::new(HashMap::new()),
         slot_occ: Mutex::new(
@@ -3236,10 +3656,13 @@ mod tests {
             llamacpp_lock: Mutex::new(()),
             sched: Mutex::new(SchedState::default()),
             sched_cv: Condvar::new(),
+            priority: Mutex::new(HashMap::new()),
             slot_swap: Mutex::new(SlotSwap::default()),
             ram_ready: Mutex::new(HashSet::new()),
             ram_miss: Mutex::new(HashSet::new()),
-        divergent: Mutex::new(HashSet::new()),
+            restore_applied: Mutex::new(HashSet::new()),
+            snapshot_bad: Mutex::new(HashSet::new()),
+            divergent: Mutex::new(HashSet::new()),
             session_slots: Mutex::new(HashMap::new()),
             slot_occ: Mutex::new(
                 (0..max_concurrent)
@@ -3318,6 +3741,23 @@ mod tests {
             plan_swap(None, false, false, "s1", true),
             SwapPlan { save_prev: None, restore: false }
         );
+    }
+
+    #[test]
+    fn divergence_without_restore_arms_a_restore() {
+        // First miss with a good snapshot: the in-slot KV is not this
+        // session's continuation, so restore the snapshot next time.
+        assert_eq!(after_divergence(false, false), AfterDivergence::ForceRestore);
+    }
+
+    #[test]
+    fn divergence_after_a_failed_restore_drops_the_snapshot() {
+        // The restore was applied and the request still re-evaluated
+        // everything: replaying it would only buy another full re-prefill.
+        assert_eq!(after_divergence(true, false), AfterDivergence::DropSnapshot);
+        // Once dropped it stays dropped until a save refreshes the file.
+        assert_eq!(after_divergence(false, true), AfterDivergence::DropSnapshot);
+        assert_eq!(after_divergence(true, true), AfterDivergence::DropSnapshot);
     }
 
     #[test]
@@ -3490,34 +3930,34 @@ mod tests {
     }
     #[test]
     fn sched_admit_owner_priority_and_escalation() {
-        let lease = Duration::from_secs(60);
+        let pol = test_policy(60);
         let mut s = SchedState::default();
 
         // first session acquires a spot
-        assert_eq!(sched_admit(&mut s, "a", 2, lease), (true, 0));
+        assert_eq!(sched_admit(&mut s, "a", 2, Priority::Normal, &pol, true), (true, 0));
         // being admitted marks the session sticky-seen: it must never be 503'd
         // again, even after an eviction
         assert!(s.seen.iter().any(|x| x == "a"));
         // same session always admitted (renews, moves to front)
-        assert_eq!(sched_admit(&mut s, "a", 2, lease), (true, 0));
+        assert_eq!(sched_admit(&mut s, "a", 2, Priority::Normal, &pol, true), (true, 0));
         // second distinct session fills the cap
-        assert_eq!(sched_admit(&mut s, "b", 2, lease), (true, 0));
+        assert_eq!(sched_admit(&mut s, "b", 2, Priority::Normal, &pol, true), (true, 0));
         // third session denied: 1st outsider -> 30s
-        assert_eq!(sched_admit(&mut s, "c", 2, lease), (false, 30));
+        assert_eq!(sched_admit(&mut s, "c", 2, Priority::Normal, &pol, true), (false, 30));
         // fourth: 2nd outsider -> 60s
-        assert_eq!(sched_admit(&mut s, "d", 2, lease), (false, 60));
+        assert_eq!(sched_admit(&mut s, "d", 2, Priority::Normal, &pol, true), (false, 60));
         // repeated outsider keeps its rank
-        assert_eq!(sched_admit(&mut s, "c", 2, lease), (false, 30));
+        assert_eq!(sched_admit(&mut s, "c", 2, Priority::Normal, &pol, true), (false, 30));
         // admitted session (even mid-stream) still admitted
         s.current = Some("a".to_string());
-        assert_eq!(sched_admit(&mut s, "a", 2, lease), (true, 0));
+        assert_eq!(sched_admit(&mut s, "a", 2, Priority::Normal, &pol, true), (true, 0));
 
         // simulate both admitted sessions idle past the lease: an outsider may
-        // evict the least-recently-active one
+        // evict the least-recently-active one (the current one stays protected)
         let now = Instant::now();
         s.last_active.insert("a".to_string(), now - Duration::from_secs(120));
         s.last_active.insert("b".to_string(), now - Duration::from_secs(61));
-        assert_eq!(sched_admit(&mut s, "c", 2, lease), (true, 0));
+        assert_eq!(sched_admit(&mut s, "c", 2, Priority::Normal, &pol, true), (true, 0));
         assert_eq!(s.admitted, vec!["c".to_string(), "a".to_string()]);
         // the evicted previously-warm session stays sticky-seen, so a returning
         // request for it is HELD (is_retry), never a fresh 503
@@ -3526,19 +3966,149 @@ mod tests {
         // a currently-streaming session is protected from eviction even when
         // its lease lapses
         let mut s2 = SchedState::default();
-        sched_admit(&mut s2, "a", 1, lease);
+        sched_admit(&mut s2, "a", 1, Priority::Normal, &pol, true);
         s2.current = Some("a".to_string());
         s2.last_active.insert("a".to_string(), Instant::now() - Duration::from_secs(120));
-        assert_eq!(sched_admit(&mut s2, "c", 1, lease), (false, 30));
+        assert_eq!(sched_admit(&mut s2, "c", 1, Priority::Normal, &pol, true), (false, 30));
         assert_eq!(s2.admitted, vec!["a".to_string()]);
 
         // but an idle (non-streaming) session past its lease IS evictable
         let mut s3 = SchedState::default();
-        sched_admit(&mut s3, "a", 1, lease);
+        sched_admit(&mut s3, "a", 1, Priority::Normal, &pol, true);
         s3.last_active.insert("a".to_string(), Instant::now() - Duration::from_secs(120));
-        assert_eq!(sched_admit(&mut s3, "c", 1, lease), (true, 0));
+        assert_eq!(sched_admit(&mut s3, "c", 1, Priority::Normal, &pol, true), (true, 0));
         assert_eq!(s3.admitted, vec!["c".to_string()]);
     }
+
+    /// Lane policy used by the scheduler tests.
+    fn test_policy(normal_secs: u64) -> LanePolicy {
+        LanePolicy {
+            high: Duration::from_secs(300),
+            normal: Duration::from_secs(normal_secs),
+            background: Duration::from_secs(30),
+            starvation: Duration::from_secs(600),
+        }
+    }
+
+    #[test]
+    fn sched_priority_lanes_evict_weakest_first() {
+        let pol = test_policy(60);
+        let mut s = SchedState::default();
+        let now = Instant::now();
+
+        // fill both warm spots: one background, one normal, both idle past lease
+        assert_eq!(sched_admit(&mut s, "bg", 2, Priority::Background, &pol, true), (true, 0));
+        assert_eq!(sched_admit(&mut s, "nm", 2, Priority::Normal, &pol, true), (true, 0));
+        s.last_active.insert("bg".to_string(), now - Duration::from_secs(120));
+        s.last_active.insert("nm".to_string(), now - Duration::from_secs(120));
+
+        // high may evict any weaker lane; background goes first
+        assert_eq!(sched_admit(&mut s, "hi", 2, Priority::High, &pol, true), (true, 0));
+        assert!(s.admitted.iter().any(|x| x == "hi"));
+        assert!(s.admitted.iter().any(|x| x == "nm"));
+        assert!(!s.admitted.iter().any(|x| x == "bg"));
+
+        // normal cannot evict an idle high session, even past its lease (keep
+        // the other normal session fresh so only the high one is a candidate)
+        s.last_active.insert("hi".to_string(), now - Duration::from_secs(120));
+        s.last_active.insert("nm".to_string(), Instant::now());
+        assert_eq!(sched_admit(&mut s, "nm2", 2, Priority::Normal, &pol, true), (false, 30));
+        assert!(s.admitted.iter().any(|x| x == "hi"));
+
+        // background cannot evict normal either, even when both are idle
+        s.last_active.insert("nm".to_string(), now - Duration::from_secs(120));
+        let (bg_ok, _) = sched_admit(&mut s, "bg2", 2, Priority::Background, &pol, true);
+        assert!(!bg_ok);
+        assert!(s.admitted.iter().any(|x| x == "nm"));
+
+        // background can displace background
+        let mut b = SchedState::default();
+        sched_admit(&mut b, "bg1", 1, Priority::Background, &pol, true);
+        b.last_active.insert("bg1".to_string(), now - Duration::from_secs(120));
+        assert_eq!(sched_admit(&mut b, "bg2", 1, Priority::Background, &pol, true), (true, 0));
+        assert_eq!(b.admitted, vec!["bg2".to_string()]);
+    }
+
+    #[test]
+    fn sched_child_never_evicts_root() {
+        let pol = test_policy(60);
+        let now = Instant::now();
+
+        // parent + one child filling a 2-slot set, both idle past the lease: a
+        // second subagent may take the *child's* spot, never the parent's.
+        let mut s = SchedState::default();
+        assert_eq!(sched_admit(&mut s, "parent", 2, Priority::Normal, &pol, true), (true, 0));
+        assert_eq!(sched_admit(&mut s, "child", 2, Priority::Normal, &pol, false), (true, 0));
+        s.last_active.insert("parent".to_string(), now - Duration::from_secs(600));
+        s.last_active.insert("child".to_string(), now - Duration::from_secs(600));
+        assert_eq!(sched_admit(&mut s, "child2", 2, Priority::Normal, &pol, false), (true, 0));
+        assert!(s.admitted.iter().any(|x| x == "parent"), "parent keeps its warm spot");
+        assert!(!s.admitted.iter().any(|x| x == "child"), "the sibling was the victim");
+
+        // two idle roots and no children: a child is denied rather than
+        // displacing a parent.
+        let mut s2 = SchedState::default();
+        sched_admit(&mut s2, "p1", 2, Priority::Normal, &pol, true);
+        sched_admit(&mut s2, "p2", 2, Priority::Normal, &pol, true);
+        s2.last_active.insert("p1".to_string(), now - Duration::from_secs(600));
+        s2.last_active.insert("p2".to_string(), now - Duration::from_secs(600));
+        assert_eq!(sched_admit(&mut s2, "c", 2, Priority::Normal, &pol, false), (false, 30));
+
+        // a root prefers a child as its victim, even when the child is fresher.
+        let mut s3 = SchedState::default();
+        sched_admit(&mut s3, "parent", 2, Priority::Normal, &pol, true);
+        sched_admit(&mut s3, "child", 2, Priority::Normal, &pol, false);
+        s3.last_active.insert("parent".to_string(), now - Duration::from_secs(600));
+        s3.last_active.insert("child".to_string(), now - Duration::from_secs(600));
+        assert_eq!(sched_admit(&mut s3, "root2", 2, Priority::Normal, &pol, true), (true, 0));
+        assert!(!s3.admitted.iter().any(|x| x == "child"), "child evicted before the parent");
+    }
+
+    #[test]
+    fn sched_priority_high_uses_longer_lease() {
+        let pol = test_policy(60);
+        let mut s = SchedState::default();
+        let now = Instant::now();
+        sched_admit(&mut s, "h1", 1, Priority::High, &pol, true);
+        // 100s idle: past the normal lease, inside the high lease
+        s.last_active.insert("h1".to_string(), now - Duration::from_secs(100));
+        assert_eq!(sched_admit(&mut s, "h2", 1, Priority::High, &pol, true), (false, 30));
+        // 400s idle: the high lease lapsed, high may displace high
+        s.last_active.insert("h1".to_string(), now - Duration::from_secs(400));
+        assert_eq!(sched_admit(&mut s, "h2", 1, Priority::High, &pol, true), (true, 0));
+        assert_eq!(s.admitted, vec!["h2".to_string()]);
+    }
+
+    #[test]
+    fn sched_background_promoted_after_starvation() {
+        let pol = test_policy(60);
+        let mut s = SchedState::default();
+        let now = Instant::now();
+        sched_admit(&mut s, "a", 2, Priority::Normal, &pol, true);
+        sched_admit(&mut s, "b", 2, Priority::Normal, &pol, true);
+        s.last_active.insert("a".to_string(), now - Duration::from_secs(120));
+        s.last_active.insert("b".to_string(), now - Duration::from_secs(120));
+
+        // background is denied while both normal sessions are inside the warm set
+        assert_eq!(sched_admit(&mut s, "bg", 2, Priority::Background, &pol, true), (false, 30));
+        // after the starvation window it is treated as normal and gets a spot
+        s.outsider_since.insert("bg".to_string(), now - Duration::from_secs(700));
+        assert_eq!(sched_admit(&mut s, "bg", 2, Priority::Background, &pol, true), (true, 0));
+        assert!(s.admitted.iter().any(|x| x == "bg"));
+    }
+
+    #[test]
+    fn priority_parsing() {
+        assert_eq!(parse_priority(Some("high")), Priority::High);
+        assert_eq!(parse_priority(Some("  HIGH ")), Priority::High);
+        assert_eq!(parse_priority(Some("interactive")), Priority::High);
+        assert_eq!(parse_priority(Some("background")), Priority::Background);
+        assert_eq!(parse_priority(Some("batch")), Priority::Background);
+        assert_eq!(parse_priority(Some("normal")), Priority::Normal);
+        assert_eq!(parse_priority(Some("nonsense")), Priority::Normal);
+        assert_eq!(parse_priority(None), Priority::Normal);
+    }
+
 }
 
 #[cfg(test)]
