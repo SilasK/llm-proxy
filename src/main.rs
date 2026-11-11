@@ -62,6 +62,19 @@ fn after_divergence(restored_here: bool, snapshot_bad: bool) -> AfterDivergence 
     }
 }
 
+/// Whether a divergent conversation's in-slot state must be preserved on a
+/// switch-out instead of being written to disk. Only a divergent conversation
+/// that already has a snapshot has something worth protecting. Without one the
+/// live slot state is the *only* state that can ever cache this conversation:
+/// skipping the save would leave it with no snapshot forever, so every turn it
+/// returns to an empty slot and re-prefills its whole history (observed as a
+/// 71k-token, ~2 min prefill per turn). Saving is safe because
+/// `after_divergence` drops the file again the moment a restore of it still
+/// misses, so a bad snapshot cannot loop.
+fn keep_divergent_snapshot(divergent: bool, have_snapshot: bool) -> bool {
+    divergent && have_snapshot
+}
+
 const SSE_KEEPALIVE_SECS: Duration = Duration::from_secs(15);
 /// SSE comment line repeated until the payload exceeds the encoder's 8 KiB
 /// buffer (clients ignore `:` comment lines, so this is protocol-safe).
@@ -1896,15 +1909,27 @@ fn maybe_swap_slot(
         // The outgoing conversation's in-slot KV is worthless if its last
         // request diverged (title/aux call, undo, edited message): saving it
         // would replace a good snapshot with garbage. Keep the snapshot and let
-        // that conversation restore it on its next request.
+        // that conversation restore it on its next request. A divergent
+        // conversation with no snapshot has nothing to protect, so its live
+        // state is saved instead (see `keep_divergent_snapshot`).
         let leaving = prev_conv.clone().or_else(|| prev.clone());
         if let Some(ref leaving) = leaving {
-            if shared.divergent.lock().unwrap().contains(leaving) {
+            let divergent = shared.divergent.lock().unwrap().contains(leaving);
+            let have_snapshot = Path::new(dir)
+                .join(format!("{}.bin", slot_stem(leaving)))
+                .exists();
+            if keep_divergent_snapshot(divergent, have_snapshot) {
                 eprintln!(
                     "  slotswap: '{}' — slot holds a divergent prompt, keeping its snapshot",
                     leaving
                 );
             } else {
+                if divergent {
+                    eprintln!(
+                        "  slotswap: '{}' — divergent prompt and no snapshot, saving the live state",
+                        leaving
+                    );
+                }
                 slot_save_restore(port, "save", &format!("{}.bin", slot_stem(leaving)));
                 // The slot's real state is on disk again: whatever made the old
                 // snapshot unusable no longer applies.
@@ -3758,6 +3783,19 @@ mod tests {
         // Once dropped it stays dropped until a save refreshes the file.
         assert_eq!(after_divergence(false, true), AfterDivergence::DropSnapshot);
         assert_eq!(after_divergence(true, true), AfterDivergence::DropSnapshot);
+    }
+
+    #[test]
+    fn divergent_conversation_without_a_snapshot_still_gets_saved() {
+        // With a snapshot on disk: keep it, the live state is garbage.
+        assert!(keep_divergent_snapshot(true, true));
+        // Without one there is nothing to protect. Skipping the save would
+        // leave the conversation with no snapshot forever, so every turn it
+        // returns to an empty slot and re-prefills its whole history.
+        assert!(!keep_divergent_snapshot(true, false));
+        // Non-divergent conversations always save.
+        assert!(!keep_divergent_snapshot(false, true));
+        assert!(!keep_divergent_snapshot(false, false));
     }
 
     #[test]
