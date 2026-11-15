@@ -234,6 +234,14 @@ struct AppConfig {
     /// batch work cannot be starved forever by an always-busy interactive set.
     #[serde(default = "default_starvation_secs")]
     starvation_secs: u64,
+    /// How long one sibling subagent conversation keeps the *child lane* of its
+    /// family while quiet. Only one sibling of a parent runs at a time; a
+    /// different sibling waits until the active one has been quiet this long.
+    /// Shorter than the warm-spot lease on purpose: a child's turns are seconds
+    /// apart, so a longer silence means it is waiting on a tool and the lane
+    /// should move. A handoff costs a save+restore (2.5-4.5 s), not a prefill.
+    #[serde(default = "default_child_lease_secs")]
+    child_lease_secs: u64,
     /// Force the disk save/restore on every session switch instead of trusting
     /// llama.cpp's RAM prompt cache ("RAM-warm skip"). On hybrid/recurrent
     /// models the RAM path has no non-checkpoint fallback, and a slot overwritten
@@ -295,6 +303,9 @@ fn default_lease_background_secs() -> u64 {
 }
 fn default_starvation_secs() -> u64 {
     600
+}
+fn default_child_lease_secs() -> u64 {
+    30
 }
 fn default_slot_retention_secs() -> u64 {
     7 * 24 * 3600
@@ -663,6 +674,14 @@ struct SchedState {
     /// subagents keeps at least one warm spot while the family runs; roots are
     /// preferred victims when a child needs a spot.
     child: HashMap<String, bool>,
+    /// Family (parent session id) -> the sibling *conversation* that currently
+    /// owns the child lane, plus its last activity. Only one sibling subagent
+    /// conversation of a family runs at a time: a different sibling is held until
+    /// the active one has been quiet past its lease. The parent (root) is exempt
+    /// and never blocked by this. Replaces the open fan-out, where six siblings
+    /// interleaved on the single slot and every turn boundary cost a save and a
+    /// restore.
+    active_child: HashMap<String, (String, Instant)>,
 }
 
 impl Default for SchedState {
@@ -676,6 +695,7 @@ impl Default for SchedState {
             seen: Vec::new(),
             current: None,
             child: HashMap::new(),
+            active_child: HashMap::new(),
         }
     }
 }
@@ -1334,6 +1354,7 @@ fn idle_main(shared: Arc<Shared>) {
             sc.outsider_since.clear();
             sc.seen.clear();
             sc.current = None;
+            sc.active_child.clear();
             drop(sc);
             shared.priority.lock().unwrap().clear();
             // Next load spawns an empty slot.
@@ -1362,17 +1383,73 @@ const NEWCOMER_WAIT_CAP_SECS: u64 = 120;
 /// given Retry-After. Retry-After escalates with the outsider's arrival rank:
 /// 1st outsider ~30s, 2nd ~60s, 3rd+ ~120s (cap). Sessions beyond the cap poll
 /// with this backoff until an admitted session goes quiet past the lease.
+///
+/// Sibling subagents of one family are serialised inside their single warm spot:
+/// one conversation holds the *child lane* until it has been quiet past
+/// `child_lease`, and a different sibling is denied until then. The family's own
+/// session is exempt (root, or a subagent that has children of its own), so it
+/// can always go in between two child turns.
 fn sched_admit(
+    sched: &mut SchedState,
+    sid: &str,
+    conv: Option<&str>,
+    max_sessions: usize,
+    lane: Priority,
+    policy: &LanePolicy,
+    is_root: bool,
+    child_lease: Duration,
+) -> (bool, u64) {
+    let now = Instant::now();
+    let conv = conv.unwrap_or(sid);
+    // `own` is the family's own session: its own id arriving as the conversation
+    // key. That covers both a root and a subagent that has spawned its own
+    // children (OpenCode sends a subagent-parent its own id as
+    // `x-opencode-session-id`), so a parent nested under another parent is still
+    // exempt from the child lane.
+    let own = conv == sid;
+    sched.lanes.insert(sid.to_string(), lane);
+    sched.child.insert(sid.to_string(), !is_root);
+
+    // Child lane: a family runs one sibling conversation at a time. The active
+    // sibling keeps it across its turns (that is what keeps them warm in place),
+    // and a sibling takes over once the active one has been quiet past its lease.
+    // The family's own session is exempt: it always gets in, and taking the slot
+    // from a child only costs a save+restore, not a prefill.
+    if !own {
+        if let Some((active, last)) = sched.active_child.get(sid) {
+            if active != conv && now.saturating_duration_since(*last) < child_lease {
+                // Held, not bounced: the family is already `seen`, so the caller
+                // queues this request and re-checks on its 250ms cadence.
+                return (false, NEWCOMER_WAIT_STEP_SECS);
+            }
+        }
+    }
+
+    let (admit, retry) = sched_admit_session(sched, sid, max_sessions, lane, policy);
+    if admit && !own {
+        if let Some((active, _)) = sched.active_child.get(sid) {
+            if active != conv {
+                eprintln!(
+                    "  sched: child lane '{}' -> '{}' (previous sibling quiet past lease)",
+                    active, conv
+                );
+            }
+        }
+        sched
+            .active_child
+            .insert(sid.to_string(), (conv.to_string(), now));
+    }
+    (admit, retry)
+}
+
+fn sched_admit_session(
     sched: &mut SchedState,
     sid: &str,
     max_sessions: usize,
     lane: Priority,
     policy: &LanePolicy,
-    is_root: bool,
 ) -> (bool, u64) {
     let now = Instant::now();
-    sched.lanes.insert(sid.to_string(), lane);
-    sched.child.insert(sid.to_string(), !is_root);
 
     if let Some(pos) = sched.admitted.iter().position(|s| s == sid) {
         sched.admitted.remove(pos);
@@ -1497,12 +1574,20 @@ fn mark_seen(sched: &mut SchedState, sid: &str) {
 
 /// Called when an admitted session's request completes: clears the current
 /// marker and renews its lease so a long generation doesn't cost the warm spot.
-fn renew_session(shared: &Shared, sid: &str) {
+/// Also renews the child lane when this request belongs to the sibling that owns
+/// it, so a 200s generation does not hand the lane to a waiting sibling.
+fn renew_session(shared: &Shared, sid: &str, conv: Option<&str>) {
     let mut sc = shared.sched.lock().unwrap();
     if sc.current.as_deref() == Some(sid) {
         sc.current = None;
     }
     sc.last_active.insert(sid.to_string(), Instant::now());
+    let conv = conv.unwrap_or(sid);
+    if let Some((active, last)) = sc.active_child.get_mut(sid) {
+        if active == conv {
+            *last = Instant::now();
+        }
+    }
     // A stream completed: wake any held outsider so it can re-check for a slot.
     shared.sched_cv.notify_all();
 }
@@ -2703,10 +2788,11 @@ fn forward_llm(
     let shared_d = Arc::clone(&shared);
     let key_d = key.to_string();
     let sid_d = session.clone();
+    let conv_d = snap.clone();
     let decr = move || {
         decr_in_flight(&shared_d, &key_d);
         if let Some(s) = sid_d {
-            renew_session(&shared_d, &s);
+            renew_session(&shared_d, &s, conv_d.as_deref());
         }
     };
 
@@ -3118,7 +3204,16 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                 || sc.seen.iter().any(|s| s == sid)
                 || disk_warm;
             let (admit, retry) =
-                sched_admit(&mut sc, sid, shared.config.max_sessions, priority, &policy, is_root);
+                sched_admit(
+                    &mut sc,
+                    sid,
+                    conv.as_deref(),
+                    shared.config.max_sessions,
+                    priority,
+                    &policy,
+                    is_root,
+                    Duration::from_secs(shared.config.child_lease_secs),
+                );
             // Background never holds: hand the slot back to the client's queue
             // immediately so interactive turns are not delayed by batch work.
             if !admit && priority == Priority::Background {
@@ -3180,7 +3275,16 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                     let (guard, _) = shared.sched_cv.wait_timeout(sc, Duration::from_millis(250)).unwrap();
                     sc = guard;
                     let (a, _) =
-                        sched_admit(&mut sc, sid, shared.config.max_sessions, priority, &policy, is_root);
+                        sched_admit(
+                    &mut sc,
+                    sid,
+                    conv.as_deref(),
+                    shared.config.max_sessions,
+                    priority,
+                    &policy,
+                    is_root,
+                    Duration::from_secs(shared.config.child_lease_secs),
+                );
                     admitted = a;
                 }
                 shared.sched_cv.notify_all();
@@ -4009,30 +4113,30 @@ mod tests {
         let mut s = SchedState::default();
 
         // first session acquires a spot
-        assert_eq!(sched_admit(&mut s, "a", 2, Priority::Normal, &pol, true), (true, 0));
+        assert_eq!(sched_admit(&mut s, "a", None, 2, Priority::Normal, &pol, true, test_child_lease()), (true, 0));
         // being admitted marks the session sticky-seen: it must never be 503'd
         // again, even after an eviction
         assert!(s.seen.iter().any(|x| x == "a"));
         // same session always admitted (renews, moves to front)
-        assert_eq!(sched_admit(&mut s, "a", 2, Priority::Normal, &pol, true), (true, 0));
+        assert_eq!(sched_admit(&mut s, "a", None, 2, Priority::Normal, &pol, true, test_child_lease()), (true, 0));
         // second distinct session fills the cap
-        assert_eq!(sched_admit(&mut s, "b", 2, Priority::Normal, &pol, true), (true, 0));
+        assert_eq!(sched_admit(&mut s, "b", None, 2, Priority::Normal, &pol, true, test_child_lease()), (true, 0));
         // third session denied: 1st outsider -> 30s
-        assert_eq!(sched_admit(&mut s, "c", 2, Priority::Normal, &pol, true), (false, 30));
+        assert_eq!(sched_admit(&mut s, "c", None, 2, Priority::Normal, &pol, true, test_child_lease()), (false, 30));
         // fourth: 2nd outsider -> 60s
-        assert_eq!(sched_admit(&mut s, "d", 2, Priority::Normal, &pol, true), (false, 60));
+        assert_eq!(sched_admit(&mut s, "d", None, 2, Priority::Normal, &pol, true, test_child_lease()), (false, 60));
         // repeated outsider keeps its rank
-        assert_eq!(sched_admit(&mut s, "c", 2, Priority::Normal, &pol, true), (false, 30));
+        assert_eq!(sched_admit(&mut s, "c", None, 2, Priority::Normal, &pol, true, test_child_lease()), (false, 30));
         // admitted session (even mid-stream) still admitted
         s.current = Some("a".to_string());
-        assert_eq!(sched_admit(&mut s, "a", 2, Priority::Normal, &pol, true), (true, 0));
+        assert_eq!(sched_admit(&mut s, "a", None, 2, Priority::Normal, &pol, true, test_child_lease()), (true, 0));
 
         // simulate both admitted sessions idle past the lease: an outsider may
         // evict the least-recently-active one (the current one stays protected)
         let now = Instant::now();
         s.last_active.insert("a".to_string(), now - Duration::from_secs(120));
         s.last_active.insert("b".to_string(), now - Duration::from_secs(61));
-        assert_eq!(sched_admit(&mut s, "c", 2, Priority::Normal, &pol, true), (true, 0));
+        assert_eq!(sched_admit(&mut s, "c", None, 2, Priority::Normal, &pol, true, test_child_lease()), (true, 0));
         assert_eq!(s.admitted, vec!["c".to_string(), "a".to_string()]);
         // the evicted previously-warm session stays sticky-seen, so a returning
         // request for it is HELD (is_retry), never a fresh 503
@@ -4041,21 +4145,25 @@ mod tests {
         // a currently-streaming session is protected from eviction even when
         // its lease lapses
         let mut s2 = SchedState::default();
-        sched_admit(&mut s2, "a", 1, Priority::Normal, &pol, true);
+        sched_admit(&mut s2, "a", None, 1, Priority::Normal, &pol, true, test_child_lease());
         s2.current = Some("a".to_string());
         s2.last_active.insert("a".to_string(), Instant::now() - Duration::from_secs(120));
-        assert_eq!(sched_admit(&mut s2, "c", 1, Priority::Normal, &pol, true), (false, 30));
+        assert_eq!(sched_admit(&mut s2, "c", None, 1, Priority::Normal, &pol, true, test_child_lease()), (false, 30));
         assert_eq!(s2.admitted, vec!["a".to_string()]);
 
         // but an idle (non-streaming) session past its lease IS evictable
         let mut s3 = SchedState::default();
-        sched_admit(&mut s3, "a", 1, Priority::Normal, &pol, true);
+        sched_admit(&mut s3, "a", None, 1, Priority::Normal, &pol, true, test_child_lease());
         s3.last_active.insert("a".to_string(), Instant::now() - Duration::from_secs(120));
-        assert_eq!(sched_admit(&mut s3, "c", 1, Priority::Normal, &pol, true), (true, 0));
+        assert_eq!(sched_admit(&mut s3, "c", None, 1, Priority::Normal, &pol, true, test_child_lease()), (true, 0));
         assert_eq!(s3.admitted, vec!["c".to_string()]);
     }
 
     /// Lane policy used by the scheduler tests.
+    fn test_child_lease() -> Duration {
+        Duration::from_secs(30)
+    }
+
     fn test_policy(normal_secs: u64) -> LanePolicy {
         LanePolicy {
             high: Duration::from_secs(300),
@@ -4072,13 +4180,13 @@ mod tests {
         let now = Instant::now();
 
         // fill both warm spots: one background, one normal, both idle past lease
-        assert_eq!(sched_admit(&mut s, "bg", 2, Priority::Background, &pol, true), (true, 0));
-        assert_eq!(sched_admit(&mut s, "nm", 2, Priority::Normal, &pol, true), (true, 0));
+        assert_eq!(sched_admit(&mut s, "bg", None, 2, Priority::Background, &pol, true, test_child_lease()), (true, 0));
+        assert_eq!(sched_admit(&mut s, "nm", None, 2, Priority::Normal, &pol, true, test_child_lease()), (true, 0));
         s.last_active.insert("bg".to_string(), now - Duration::from_secs(120));
         s.last_active.insert("nm".to_string(), now - Duration::from_secs(120));
 
         // high may evict any weaker lane; background goes first
-        assert_eq!(sched_admit(&mut s, "hi", 2, Priority::High, &pol, true), (true, 0));
+        assert_eq!(sched_admit(&mut s, "hi", None, 2, Priority::High, &pol, true, test_child_lease()), (true, 0));
         assert!(s.admitted.iter().any(|x| x == "hi"));
         assert!(s.admitted.iter().any(|x| x == "nm"));
         assert!(!s.admitted.iter().any(|x| x == "bg"));
@@ -4087,20 +4195,20 @@ mod tests {
         // the other normal session fresh so only the high one is a candidate)
         s.last_active.insert("hi".to_string(), now - Duration::from_secs(120));
         s.last_active.insert("nm".to_string(), Instant::now());
-        assert_eq!(sched_admit(&mut s, "nm2", 2, Priority::Normal, &pol, true), (false, 30));
+        assert_eq!(sched_admit(&mut s, "nm2", None, 2, Priority::Normal, &pol, true, test_child_lease()), (false, 30));
         assert!(s.admitted.iter().any(|x| x == "hi"));
 
         // background cannot evict normal either, even when both are idle
         s.last_active.insert("nm".to_string(), now - Duration::from_secs(120));
-        let (bg_ok, _) = sched_admit(&mut s, "bg2", 2, Priority::Background, &pol, true);
+        let (bg_ok, _) = sched_admit(&mut s, "bg2", None, 2, Priority::Background, &pol, true, test_child_lease());
         assert!(!bg_ok);
         assert!(s.admitted.iter().any(|x| x == "nm"));
 
         // background can displace background
         let mut b = SchedState::default();
-        sched_admit(&mut b, "bg1", 1, Priority::Background, &pol, true);
+        sched_admit(&mut b, "bg1", None, 1, Priority::Background, &pol, true, test_child_lease());
         b.last_active.insert("bg1".to_string(), now - Duration::from_secs(120));
-        assert_eq!(sched_admit(&mut b, "bg2", 1, Priority::Background, &pol, true), (true, 0));
+        assert_eq!(sched_admit(&mut b, "bg2", None, 1, Priority::Background, &pol, true, test_child_lease()), (true, 0));
         assert_eq!(b.admitted, vec!["bg2".to_string()]);
     }
 
@@ -4112,31 +4220,94 @@ mod tests {
         // parent + one child filling a 2-slot set, both idle past the lease: a
         // second subagent may take the *child's* spot, never the parent's.
         let mut s = SchedState::default();
-        assert_eq!(sched_admit(&mut s, "parent", 2, Priority::Normal, &pol, true), (true, 0));
-        assert_eq!(sched_admit(&mut s, "child", 2, Priority::Normal, &pol, false), (true, 0));
+        assert_eq!(sched_admit(&mut s, "parent", None, 2, Priority::Normal, &pol, true, test_child_lease()), (true, 0));
+        assert_eq!(sched_admit(&mut s, "child", None, 2, Priority::Normal, &pol, false, test_child_lease()), (true, 0));
         s.last_active.insert("parent".to_string(), now - Duration::from_secs(600));
         s.last_active.insert("child".to_string(), now - Duration::from_secs(600));
-        assert_eq!(sched_admit(&mut s, "child2", 2, Priority::Normal, &pol, false), (true, 0));
+        assert_eq!(sched_admit(&mut s, "child2", None, 2, Priority::Normal, &pol, false, test_child_lease()), (true, 0));
         assert!(s.admitted.iter().any(|x| x == "parent"), "parent keeps its warm spot");
         assert!(!s.admitted.iter().any(|x| x == "child"), "the sibling was the victim");
 
         // two idle roots and no children: a child is denied rather than
         // displacing a parent.
         let mut s2 = SchedState::default();
-        sched_admit(&mut s2, "p1", 2, Priority::Normal, &pol, true);
-        sched_admit(&mut s2, "p2", 2, Priority::Normal, &pol, true);
+        sched_admit(&mut s2, "p1", None, 2, Priority::Normal, &pol, true, test_child_lease());
+        sched_admit(&mut s2, "p2", None, 2, Priority::Normal, &pol, true, test_child_lease());
         s2.last_active.insert("p1".to_string(), now - Duration::from_secs(600));
         s2.last_active.insert("p2".to_string(), now - Duration::from_secs(600));
-        assert_eq!(sched_admit(&mut s2, "c", 2, Priority::Normal, &pol, false), (false, 30));
+        assert_eq!(sched_admit(&mut s2, "c", None, 2, Priority::Normal, &pol, false, test_child_lease()), (false, 30));
 
         // a root prefers a child as its victim, even when the child is fresher.
         let mut s3 = SchedState::default();
-        sched_admit(&mut s3, "parent", 2, Priority::Normal, &pol, true);
-        sched_admit(&mut s3, "child", 2, Priority::Normal, &pol, false);
+        sched_admit(&mut s3, "parent", None, 2, Priority::Normal, &pol, true, test_child_lease());
+        sched_admit(&mut s3, "child", None, 2, Priority::Normal, &pol, false, test_child_lease());
         s3.last_active.insert("parent".to_string(), now - Duration::from_secs(600));
         s3.last_active.insert("child".to_string(), now - Duration::from_secs(600));
-        assert_eq!(sched_admit(&mut s3, "root2", 2, Priority::Normal, &pol, true), (true, 0));
+        assert_eq!(sched_admit(&mut s3, "root2", None, 2, Priority::Normal, &pol, true, test_child_lease()), (true, 0));
         assert!(!s3.admitted.iter().any(|x| x == "child"), "child evicted before the parent");
+    }
+
+    #[test]
+    fn sched_child_lane_runs_one_sibling_at_a_time() {
+        let pol = test_policy(60);
+        let mut s = SchedState::default();
+        // The parent opens the family's warm spot, then hands it to one child.
+        assert_eq!(
+            sched_admit(&mut s, "parent", Some("parent"), 2, Priority::Normal, &pol, true, test_child_lease()),
+            (true, 0)
+        );
+        assert_eq!(
+            sched_admit(&mut s, "parent", Some("child_a"), 2, Priority::Normal, &pol, false, test_child_lease()),
+            (true, 0)
+        );
+        // The same sibling keeps the lane across its turns: warm in place.
+        assert_eq!(
+            sched_admit(&mut s, "parent", Some("child_a"), 2, Priority::Normal, &pol, false, test_child_lease()),
+            (true, 0)
+        );
+        // A different sibling is held while the first is still working.
+        assert_eq!(
+            sched_admit(&mut s, "parent", Some("child_b"), 2, Priority::Normal, &pol, false, test_child_lease()),
+            (false, NEWCOMER_WAIT_STEP_SECS)
+        );
+        // ...but the family's own session always gets in, even while a child owns
+        // the lane. It may itself be a subagent of a higher parent (`is_root`
+        // false), which is the normal "subagent that spawns subagents" shape.
+        assert_eq!(
+            sched_admit(&mut s, "parent", Some("parent"), 2, Priority::Normal, &pol, false, test_child_lease()),
+            (true, 0)
+        );
+        // The same still holds for a real root.
+        assert_eq!(
+            sched_admit(&mut s, "parent", Some("parent"), 2, Priority::Normal, &pol, true, test_child_lease()),
+            (true, 0)
+        );
+        // Once the active sibling has been quiet past its lease, the lane moves.
+        s.active_child.insert(
+            "parent".to_string(),
+            ("child_a".to_string(), Instant::now() - Duration::from_secs(120)),
+        );
+        assert_eq!(
+            sched_admit(&mut s, "parent", Some("child_b"), 2, Priority::Normal, &pol, false, test_child_lease()),
+            (true, 0)
+        );
+        assert_eq!(
+            s.active_child.get("parent").map(|(c, _)| c.as_str()),
+            Some("child_b")
+        );
+    }
+
+    #[test]
+    fn sched_child_lane_is_per_family() {
+        let pol = test_policy(60);
+        let mut s = SchedState::default();
+        sched_admit(&mut s, "p1", Some("p1"), 3, Priority::Normal, &pol, true, test_child_lease());
+        sched_admit(&mut s, "p1", Some("p1_child"), 3, Priority::Normal, &pol, false, test_child_lease());
+        // A different family's child is not blocked by p1's lane.
+        assert_eq!(
+            sched_admit(&mut s, "p2", Some("p2_child"), 3, Priority::Normal, &pol, false, test_child_lease()),
+            (true, 0)
+        );
     }
 
     #[test]
@@ -4144,13 +4315,13 @@ mod tests {
         let pol = test_policy(60);
         let mut s = SchedState::default();
         let now = Instant::now();
-        sched_admit(&mut s, "h1", 1, Priority::High, &pol, true);
+        sched_admit(&mut s, "h1", None, 1, Priority::High, &pol, true, test_child_lease());
         // 100s idle: past the normal lease, inside the high lease
         s.last_active.insert("h1".to_string(), now - Duration::from_secs(100));
-        assert_eq!(sched_admit(&mut s, "h2", 1, Priority::High, &pol, true), (false, 30));
+        assert_eq!(sched_admit(&mut s, "h2", None, 1, Priority::High, &pol, true, test_child_lease()), (false, 30));
         // 400s idle: the high lease lapsed, high may displace high
         s.last_active.insert("h1".to_string(), now - Duration::from_secs(400));
-        assert_eq!(sched_admit(&mut s, "h2", 1, Priority::High, &pol, true), (true, 0));
+        assert_eq!(sched_admit(&mut s, "h2", None, 1, Priority::High, &pol, true, test_child_lease()), (true, 0));
         assert_eq!(s.admitted, vec!["h2".to_string()]);
     }
 
@@ -4159,16 +4330,16 @@ mod tests {
         let pol = test_policy(60);
         let mut s = SchedState::default();
         let now = Instant::now();
-        sched_admit(&mut s, "a", 2, Priority::Normal, &pol, true);
-        sched_admit(&mut s, "b", 2, Priority::Normal, &pol, true);
+        sched_admit(&mut s, "a", None, 2, Priority::Normal, &pol, true, test_child_lease());
+        sched_admit(&mut s, "b", None, 2, Priority::Normal, &pol, true, test_child_lease());
         s.last_active.insert("a".to_string(), now - Duration::from_secs(120));
         s.last_active.insert("b".to_string(), now - Duration::from_secs(120));
 
         // background is denied while both normal sessions are inside the warm set
-        assert_eq!(sched_admit(&mut s, "bg", 2, Priority::Background, &pol, true), (false, 30));
+        assert_eq!(sched_admit(&mut s, "bg", None, 2, Priority::Background, &pol, true, test_child_lease()), (false, 30));
         // after the starvation window it is treated as normal and gets a spot
         s.outsider_since.insert("bg".to_string(), now - Duration::from_secs(700));
-        assert_eq!(sched_admit(&mut s, "bg", 2, Priority::Background, &pol, true), (true, 0));
+        assert_eq!(sched_admit(&mut s, "bg", None, 2, Priority::Background, &pol, true, test_child_lease()), (true, 0));
         assert!(s.admitted.iter().any(|x| x == "bg"));
     }
 
