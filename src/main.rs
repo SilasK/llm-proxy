@@ -75,6 +75,26 @@ fn keep_divergent_snapshot(divergent: bool, have_snapshot: bool) -> bool {
     divergent && have_snapshot
 }
 
+/// Acquire `m` within `budget`, polling. An admitted request must not sit
+/// silently on the serial lock behind a long generation: the Cloudflare edge
+/// kills a request that sends no bytes for ~100s with a **524**, which the
+/// client does not retry, and the client's own headers timeout behaves the same
+/// way. A retryable 503 is the safe failure mode, so the wait is bounded here
+/// and the request goes back to the client (whose retry restarts both timers).
+/// `None` means the budget elapsed.
+fn lock_timeout<'a, T>(m: &'a Mutex<T>, budget: Duration) -> Option<std::sync::MutexGuard<'a, T>> {
+    let deadline = Instant::now() + budget;
+    loop {
+        if let Ok(g) = m.try_lock() {
+            return Some(g);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 /// Whether the serial slot holds a conversation other than the one arriving,
 /// i.e. whether its KV has to be saved before being overwritten.
 ///
@@ -3185,6 +3205,9 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
     // loop re-queues it (an indefinite hold would trip the client headers timeout,
     // which is NOT retried and kills the request).
     let _serial = if model.engine == "llamacpp" && model.max_concurrent <= 1 {
+        // One silent-window budget for the whole wait: admission hold plus the
+        // serial-lock wait must fit under the Cloudflare no-bytes timeout.
+        let wait_start = Instant::now();
         let policy = LanePolicy {
             high: Duration::from_secs(shared.config.lease_high_secs),
             normal: Duration::from_secs(shared.config.lease_secs),
@@ -3321,7 +3344,33 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                 drop(sc);
             }
         }
-        let guard = shared.llamacpp_lock.lock().unwrap();
+        // Bounded lock wait. The slot is single and a generation can run for
+        // minutes (measured 167s), during which a queued request sends nothing:
+        // that is a guaranteed 524 at the edge / headers timeout at the client,
+        // and neither is retried. Hand it back as a retryable 503 instead, so
+        // the client (or LiteLLM in front of it) retries with fresh timers.
+        let hold_cap = Duration::from_millis(shared.config.sched_hold_ms);
+        let budget = hold_cap
+            .saturating_sub(wait_start.elapsed())
+            .max(Duration::from_secs(5));
+        let Some(guard) = lock_timeout(&shared.llamacpp_lock, budget) else {
+            eprintln!(
+                "  reject[lock] 503 (session '{}' prio={} waited {:.0}s for the slot, retry {}s)",
+                sid.as_deref().unwrap_or("-"),
+                priority.as_str(),
+                wait_start.elapsed().as_secs_f64(),
+                model.retry_secs
+            );
+            respond_503(
+                request,
+                format!(
+                    "Busy: the GPU slot is still running another request. Retry in {}s.",
+                    model.retry_secs
+                ),
+                model.retry_secs,
+            );
+            return;
+        };
         // The request that acquires the serial lock is the one executing:
         // protect it from eviction and renew its lease.
         if let Some(ref sid) = sid {
@@ -3837,6 +3886,21 @@ mod tests {
             plan_swap(Some("s1"), true, false, "s1", true),
             SwapPlan { save_prev: None, restore: false }
         );
+    }
+
+    #[test]
+    fn lock_timeout_gives_up_instead_of_blocking_forever() {
+        let m = Mutex::new(1);
+        // Free mutex: acquired immediately.
+        assert!(lock_timeout(&m, Duration::from_millis(50)).is_some());
+        // Held mutex: the wait is bounded instead of blocking the caller (and,
+        // in production, the client connection) for the whole generation.
+        let held = m.lock().unwrap();
+        let start = Instant::now();
+        assert!(lock_timeout(&m, Duration::from_millis(80)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(held);
+        assert!(lock_timeout(&m, Duration::from_millis(80)).is_some());
     }
 
     #[test]
