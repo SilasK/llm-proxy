@@ -75,6 +75,23 @@ fn keep_divergent_snapshot(divergent: bool, have_snapshot: bool) -> bool {
     divergent && have_snapshot
 }
 
+/// Whether the serial slot holds a conversation other than the one arriving,
+/// i.e. whether its KV has to be saved before being overwritten.
+///
+/// Persistence is keyed by **conversation**, not by scheduling session: sibling
+/// subagents share one `X-Session-ID` (OpenCode sends the parent's id on every
+/// subagent request) but have entirely different histories, so a sibling switch
+/// is a real swap. Sharing the scheduling id is what keeps admission/eviction
+/// cheap; it must not make snapshots disappear. Consecutive requests of the same
+/// conversation return false and stay warm in place.
+fn slot_holds_other_conversation(
+    prev_conv: Option<&str>,
+    prev_sid: Option<&str>,
+    conv: &str,
+) -> bool {
+    prev_conv.or(prev_sid).is_some_and(|p| p != conv)
+}
+
 const SSE_KEEPALIVE_SECS: Duration = Duration::from_secs(15);
 /// SSE comment line repeated until the payload exceeds the encoder's 8 KiB
 /// buffer (clients ignore `:` comment lines, so this is protocol-safe).
@@ -681,16 +698,14 @@ impl Default for SchedState {
 struct SlotSwap {
     /// Session id whose KV currently occupies the serial slot (None = unknown).
     /// This is the *scheduling* id (`X-Session-ID`), i.e. the parent for a
-    /// subagent family, so sibling switches stay free (no save/restore).
+    /// subagent family. It drives admission, not persistence: see `conv`.
     owner: Option<String>,
     /// Conversation whose KV currently occupies the slot
     /// (`x-opencode-session-id`, falling back to the scheduling id). Snapshot
-    /// files are per conversation, so a subagent can never overwrite its
-    /// parent's state.
+    /// files are per conversation, and *every* conversation change is a real
+    /// swap: sibling subagents share the scheduling id but have different
+    /// histories, so each one's state is saved and restored on its own.
     conv: Option<String>,
-    /// True when `conv` belongs to a *root* (parent) conversation. A child
-    /// taking the slot from its parent saves the parent's state first.
-    conv_root: bool,
     /// True when the slot is known to be empty (fresh spawn, or after a kill).
     empty: bool,
 }
@@ -700,7 +715,6 @@ impl Default for SlotSwap {
         SlotSwap {
             owner: None,
             conv: None,
-            conv_root: true,
             empty: true,
         }
     }
@@ -912,7 +926,6 @@ fn reconcile_backends(shared: &Shared) {
                     *shared.slot_swap.lock().unwrap() = SlotSwap {
                         owner: None,
                         conv: None,
-                        conv_root: true,
                         empty: false,
                     };
                     // Adopted backend: slot contents are unknown (possibly warm)
@@ -1816,25 +1829,26 @@ fn save_all_slots(shared: &Shared, model: &ModelConfig, port: u16) {
     }
 }
 
-/// On a serial-lock session switch, persist the outgoing session's KV to disk
-/// and restore the incoming session's — UNLESS the whole warm rotation fits the
-/// RAM prompt cache, in which case the disk round-trip is skipped and llama.cpp
-/// serves the switch from RAM. Returns true when the disk swap was skipped.
+/// On a serial-lock session switch, persist the outgoing conversation's KV to
+/// disk and restore the incoming conversation's — UNLESS the whole warm rotation
+/// fits the RAM prompt cache, in which case the disk round-trip is skipped and
+/// llama.cpp serves the switch from RAM. Returns true when the disk swap was
+/// skipped.
 /// No-op (returns false) unless the model has `slot_save_path` configured.
 ///
 /// `sid` is the scheduling key (`X-Session-ID`, the parent for a subagent
 /// family); `conv` is the conversation key (`x-opencode-session-id`) used for
-/// the snapshot filename. Sharing `sid` keeps sibling subagent switches free
-/// (no disk round-trip, the RAM cache serves them), while per-conversation
-/// files mean a subagent can never overwrite its parent's saved KV. One extra
-/// rule makes that airtight: when a child takes the slot from its *parent*, the
-/// parent's state is saved first (rare: once per parent turn).
+/// the snapshot filename. Persistence is keyed by **conversation**: sibling
+/// subagents share `sid` but have different histories, so a sibling switch is a
+/// real swap (save the outgoing conversation, restore the incoming one). Only
+/// consecutive requests of the *same* conversation stay warm in place — that
+/// matters for hybrid-recurrent models, where a restore clears the slot's
+/// in-RAM context checkpoints.
 fn maybe_swap_slot(
     shared: &Shared,
     model: &ModelConfig,
     sid: &str,
     conv: Option<&str>,
-    is_root: bool,
     port: u16,
 ) -> bool {
     let Some(dir) = &model.slot_save_path else {
@@ -1849,17 +1863,15 @@ fn maybe_swap_slot(
     let snapshot = Path::new(dir).join(format!("{}.bin", stem));
 
     // Claim the slot for this session/conversation, and read what it held.
-    let (prev, prev_conv, prev_root, slot_empty) = {
+    let (prev, prev_conv, slot_empty) = {
         let mut sw = shared.slot_swap.lock().unwrap();
         let p = sw.owner.clone();
         let pc = sw.conv.clone();
-        let pr = sw.conv_root;
         let e = sw.empty;
         sw.owner = Some(sid.to_string());
         sw.conv = Some(conv.to_string());
-        sw.conv_root = is_root;
         sw.empty = false;
-        (p, pc, pr, e)
+        (p, pc, e)
     };
 
     // RAM-warm switch: skip the disk round-trip when the incoming session and
@@ -1887,25 +1899,22 @@ fn maybe_swap_slot(
         return true;
     }
 
-    // `had_prev` counts only a *different session*: consecutive requests of the
-    // same session must not self-restore, since a restore clears the slot's
-    // in-RAM context checkpoints (forcing a full re-prefill on hybrid-recurrent
-    // models). A different *conversation* of the same session is a sibling
-    // subagent: normally it inherits the slot for free from the RAM cache, but
-    // if the one leaving is the parent (root) its state is saved first so the
-    // child cannot overwrite it.
-    let had_prev = prev.as_deref().is_some_and(|p| p != sid);
-    let parent_leaving = prev.as_deref() == Some(sid)
-        && prev_conv.as_deref().is_some_and(|c| c != conv)
-        && prev_root;
-    // A request from the *same* session can still leave the slot untrustworthy:
-    // a divergent prompt (title/aux call) overwrites the KV and its checkpoints,
-    // so the session's own continuation is no longer extendable in place. The
-    // divergence guard marks that conversation; honour it with a disk restore.
-    let forced_restore = prev.as_deref() == Some(sid)
-        && shared.ram_miss.lock().unwrap().remove(conv);
+    // A *different conversation* needs a real swap even under the same
+    // scheduling id: sibling subagents share `X-Session-ID` but have different
+    // histories, so the outgoing state is saved and the incoming one restored.
+    // Only consecutive requests of the same conversation stay warm in place, and
+    // must not self-restore: a restore clears the slot's in-RAM context
+    // checkpoints, which forces a full re-prefill on hybrid-recurrent models.
+    let had_prev = slot_holds_other_conversation(prev_conv.as_deref(), prev.as_deref(), conv);
+    // A request from the *same* conversation can still leave the slot
+    // untrustworthy: a divergent prompt (undo, edited message, title/aux call)
+    // overwrites the KV and its checkpoints, so the conversation's own
+    // continuation is no longer extendable in place. The divergence guard marks
+    // that conversation; honour it with a disk restore.
+    let known_occupant = had_prev || prev.as_deref() == Some(sid);
+    let forced_restore = known_occupant && shared.ram_miss.lock().unwrap().remove(conv);
     let swap_start = Instant::now();
-    if had_prev || parent_leaving {
+    if had_prev {
         // The outgoing conversation's in-slot KV is worthless if its last
         // request diverged (title/aux call, undo, edited message): saving it
         // would replace a good snapshot with garbage. Keep the snapshot and let
@@ -1939,24 +1948,24 @@ fn maybe_swap_slot(
     }
 
     // Restore this conversation's state if we have a snapshot for it and the
-    // slot is empty (fresh spawn / post-kill) or was just saved (a different
-    // session or the parent was in the slot). Never restore over an
-    // unknown/adopted slot, and never replay a snapshot that already failed to
-    // match this client's history: that only overwrites the slot's
-    // freshly-prefilled (correct) KV and buys another full re-prefill.
+    // slot is empty (fresh spawn / post-kill) or holds a different conversation
+    // we are evicting. Never restore over an unknown/adopted slot, and never
+    // replay a snapshot that already failed to match this client's history: that
+    // only overwrites the slot's freshly-prefilled (correct) KV and buys another
+    // full re-prefill.
     let bad_snapshot = shared.snapshot_bad.lock().unwrap().contains(conv);
     let restored = !bad_snapshot
         && snapshot.exists()
-        && (slot_empty || had_prev || parent_leaving || forced_restore);
+        && (slot_empty || had_prev || forced_restore);
     if restored {
         slot_save_restore(port, "restore", &format!("{}.bin", stem));
         shared.divergent.lock().unwrap().remove(conv);
         // One shot: the response decides whether the restore actually matched.
         shared.restore_applied.lock().unwrap().insert(conv.to_string());
     }
-    if had_prev || parent_leaving || forced_restore {
+    if had_prev || forced_restore {
         eprintln!(
-            "  slotswap: '{}'{} — disk swap {}ms (restored={}, forced={}, divergence_guard={}, parent_keep={})",
+            "  slotswap: '{}'{} — disk swap {}ms (restored={}, forced={}, divergence_guard={})",
             sid,
             if conv == sid {
                 String::new()
@@ -1966,8 +1975,7 @@ fn maybe_swap_slot(
             swap_start.elapsed().as_millis(),
             restored,
             shared.config.slot_swap_always,
-            forced_restore,
-            parent_leaving
+            forced_restore
         );
     }
 
@@ -3285,7 +3293,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
     match decision {
         Decision::Serve(port) => {
             let ram_skipped = match sid.as_deref() {
-                Some(s) => maybe_swap_slot(&shared, &model, s, conv.as_deref(), is_root, port),
+                Some(s) => maybe_swap_slot(&shared, &model, s, conv.as_deref(), port),
                 None => false,
             };
             forward_llm(
@@ -3324,7 +3332,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
             match wait_loaded(&shared, &key, model.port, hold) {
                 Ok(port) => {
                     let ram_skipped = match sid.as_deref() {
-                        Some(s) => maybe_swap_slot(&shared, &model, s, conv.as_deref(), is_root, port),
+                        Some(s) => maybe_swap_slot(&shared, &model, s, conv.as_deref(), port),
                         None => false,
                     };
                     forward_llm(
@@ -3385,7 +3393,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                 match wait_loaded(&shared, &key, model.port, hold) {
                     Ok(port) => {
                         let ram_skipped = match sid.as_deref() {
-                            Some(s) => maybe_swap_slot(&shared, &model, s, conv.as_deref(), is_root, port),
+                            Some(s) => maybe_swap_slot(&shared, &model, s, conv.as_deref(), port),
                             None => false,
                         };
                         forward_llm(
@@ -3725,6 +3733,35 @@ mod tests {
             plan_swap(Some("s1"), true, false, "s1", true),
             SwapPlan { save_prev: None, restore: false }
         );
+    }
+
+    #[test]
+    fn slot_swap_is_keyed_by_conversation_not_scheduling_session() {
+        // Sibling subagents share the parent's X-Session-ID but have their own
+        // histories: a switch between them is a real swap.
+        assert!(slot_holds_other_conversation(
+            Some("conv_a"),
+            Some("parent"),
+            "conv_b"
+        ));
+        // The parent itself taking the slot back is a swap too.
+        assert!(slot_holds_other_conversation(
+            Some("conv_a"),
+            Some("parent"),
+            "parent"
+        ));
+        // Same conversation, same scheduling id: stay warm in place, never
+        // self-restore (a restore clears the hybrid model's checkpoints).
+        assert!(!slot_holds_other_conversation(
+            Some("conv_a"),
+            Some("parent"),
+            "conv_a"
+        ));
+        // Clients without a conversation header fall back to the session id.
+        assert!(!slot_holds_other_conversation(Some("s1"), Some("s1"), "s1"));
+        assert!(slot_holds_other_conversation(Some("s1"), Some("s1"), "s2"));
+        // Empty slot / adopted backend: nothing known to save.
+        assert!(!slot_holds_other_conversation(None, None, "conv_a"));
     }
 
     #[test]
