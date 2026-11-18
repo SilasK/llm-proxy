@@ -878,6 +878,13 @@ struct Shared {
     /// Raw request/response capture (`LLM_PROXY_CAPTURE_DIR`); None = disabled.
     capture_dir: Option<String>,
     capture_max_bytes: u64,
+    /// Family access keys -> display name (`LLM_FAMILY_KEYS=name:key,...`).
+    /// Checked after the admin key (`LLM_API_KEY`). Only the *name* is ever
+    /// logged; the key itself stays in the env file. A request authenticated
+    /// with a family key and carrying no `X-Session-ID` gets a synthesized
+    /// stable id (`family-<name>`) so it still gets a warm spot and a disk
+    /// snapshot instead of bypassing admission entirely.
+    family_keys: HashMap<String, String>,
 }
 
 enum Decision {
@@ -2842,6 +2849,9 @@ fn forward_llm(
     priority: Priority,
     ram_skipped: bool,
     claim: Option<SlotClaim>,
+    // Authenticated principal (`LLM_FAMILY_KEYS` name; None = admin key).
+    // Logged by name only, never the key.
+    user: Option<String>,
 ) {
     // The slot was already claimed (gate held) during admission; `claim` is held
     // for the whole function and releases the gate on drop.
@@ -2899,9 +2909,10 @@ fn forward_llm(
         format!(" desc=\"{}\"", desc)
     };
     let prio_tag = format!(" prio={}", priority.as_str());
+    let user_tag = user.map(|u| format!(" user='{}'", u)).unwrap_or_default();
     eprintln!(
-        "  fwd[{}] -> {} (model {}){}{}{}",
-        method, backend_url, key, sid_tag, prio_tag, desc_tag
+        "  fwd[{}] -> {} (model {}){}{}{}{}",
+        method, backend_url, key, sid_tag, prio_tag, desc_tag, user_tag
     );
 
     // Optional raw capture (env `LLM_PROXY_CAPTURE_DIR`). The request body is
@@ -3229,7 +3240,7 @@ fn forward_titlegen(
     }
 }
 
-fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
+fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, user: Option<String>) {
     let mut request = request;
     let mut body = Vec::new();
     let _ = request.as_reader().read_to_end(&mut body);
@@ -3285,7 +3296,13 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
     //                             divergence bookkeeping, so a subagent can never
     //                             overwrite its parent's saved KV.
     // `x-opencode-parent-session-id` marks a subagent child.
-    let sid = header_value(&request, "X-Session-ID");
+    //
+    // A request authenticated with a *family key* and carrying no
+    // `X-Session-ID` gets a synthesized stable id (`family-<name>`): without
+    // any id the request would bypass admission, never claim a warm spot and
+    // never restore a snapshot. Admin requests keep the old no-id behaviour.
+    let sid = header_value(&request, "X-Session-ID")
+        .or_else(|| user.clone().map(|u| format!("family-{}", u)));
     let is_root = header_value(&request, "x-opencode-parent-session-id").is_none();
     let conv = header_value(&request, "x-opencode-session-id")
         .or_else(|| sid.clone());
@@ -3584,6 +3601,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                 priority,
                 ram_skipped,
                 claim,
+                user,
             );
         }
         Decision::Load => {
@@ -3623,6 +3641,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                         priority,
                         ram_skipped,
                         claim,
+                        user,
                     );
                 }
                 Err(e) => {
@@ -3684,6 +3703,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
                             priority,
                             ram_skipped,
                             claim,
+                            user,
                         );
                     }
                     Err(e) => {
@@ -3734,6 +3754,29 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String) {
 // main
 // ---------------------------------------------------------------------------
 
+/// Parse `LLM_FAMILY_KEYS` (comma-separated `name:key` pairs) into a
+/// key -> name map. Malformed entries (no `:`, empty name or key) are skipped
+/// with a warning so a typo cannot prevent the proxy from starting.
+fn parse_family_keys(raw: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        match entry.split_once(':') {
+            Some((name, key)) if !name.trim().is_empty() && !key.trim().is_empty() => {
+                out.entry(key.trim().to_string())
+                    .or_insert_with(|| name.trim().to_string());
+            }
+            _ => eprintln!(
+                "  warn: ignoring malformed LLM_FAMILY_KEYS entry (expected name:key)"
+            ),
+        }
+    }
+    out
+}
+
 fn main() {
     let port: u16 = env::var("LLM_PROXY_PORT")
         .unwrap_or_else(|_| "8081".to_string())
@@ -3742,6 +3785,21 @@ fn main() {
 
     let host = env::var("LLM_PROXY_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let api_key = env::var("LLM_API_KEY").expect("LLM_API_KEY required");
+
+    // Optional family keys: `LLM_FAMILY_KEYS=name1:key1,name2:key2`. Each entry
+    // is accepted like the admin key; the name (never the key) is logged and
+    // used for the synthesized session id.
+    let family_keys = match env::var("LLM_FAMILY_KEYS") {
+        Ok(raw) if !raw.trim().is_empty() => parse_family_keys(&raw),
+        _ => HashMap::new(),
+    };
+    if !family_keys.is_empty() {
+        eprintln!(
+            "  family keys: {} configured ({:?})",
+            family_keys.len(),
+            family_keys.values().collect::<Vec<_>>()
+        );
+    }
 
     let config = load_config();
     let addr = format!("{}:{}", host, port);
@@ -3795,6 +3853,7 @@ fn main() {
             .unwrap_or(2048)
             * 1024
             * 1024,
+        family_keys,
     });
 
     // Reconcile backends from a previous proxy instance: adopt healthy ones so
@@ -3824,13 +3883,25 @@ fn main() {
     );
 
     for mut request in server.incoming_requests() {
+        // Auth: the admin key (`LLM_API_KEY`) or one of the family keys. The
+        // result is the *name* to log and synthesize into a session id (None
+        // = admin); no match -> 401. The key itself is never logged.
         let auth = request
             .headers()
             .iter()
             .find(|h| h.field.equiv("Authorization"))
             .map(|h| h.value.as_str());
-
-        if auth != Some(&format!("Bearer {}", api_key)) {
+        let mut user: Option<String> = None;
+        let mut authorized = false;
+        if let Some(tok) = auth.and_then(|a| a.strip_prefix("Bearer ")) {
+            if tok == api_key {
+                authorized = true;
+            } else if let Some(name) = shared.family_keys.get(tok) {
+                user = Some(name.clone());
+                authorized = true;
+            }
+        }
+        if !authorized {
             respond_error(request, 401, "authentication_error", "Unauthorized", None);
             continue;
         }
@@ -3888,7 +3959,7 @@ fn main() {
         }
 
         let shared2 = Arc::clone(&shared);
-        thread::spawn(move || handle_llm(shared2, request, path));
+        thread::spawn(move || handle_llm(shared2, request, path, user));
     }
 }
 
@@ -3985,6 +4056,7 @@ mod tests {
             slot_busy_cv: Condvar::new(),
             capture_dir: None,
             capture_max_bytes: 0,
+            family_keys: HashMap::new(),
         })
     }
 
@@ -4585,5 +4657,19 @@ mod keepalive_tests {
         let n = r.read(&mut out).unwrap();
         assert!(n > 0);
         assert_eq!(&out[..n], b"data: {\"ok\":true}\n\n");
+    }
+
+    #[test]
+    fn parse_family_keys_maps_key_to_name_and_skips_malformed() {
+        let m = parse_family_keys("alice:sk-alice-1, bob:sk-bob-2,,no-colon,carol:,sk-only-key:");
+        assert_eq!(m.get("sk-alice-1"), Some(&"alice".to_string()));
+        assert_eq!(m.get("sk-bob-2"), Some(&"bob".to_string()));
+        assert_eq!(m.len(), 2);
+    }
+
+    #[test]
+    fn parse_family_keys_empty_is_empty() {
+        assert!(parse_family_keys("").is_empty());
+        assert!(parse_family_keys("  ,  ").is_empty());
     }
 }
