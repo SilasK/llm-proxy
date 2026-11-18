@@ -75,6 +75,17 @@ fn keep_divergent_snapshot(divergent: bool, have_snapshot: bool) -> bool {
     divergent && have_snapshot
 }
 
+/// Age of a snapshot file in seconds. `u64::MAX` means "unknown or missing", so
+/// callers treat it as stale and rewrite it.
+fn snapshot_age_secs(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(u64::MAX)
+}
+
 /// Acquire `m` within `budget`, polling. An admitted request must not sit
 /// silently on the serial lock behind a long generation: the Cloudflare edge
 /// kills a request that sends no bytes for ~100s with a **524**, which the
@@ -272,6 +283,18 @@ struct AppConfig {
     /// never swap. Enable when snapshots are cheap relative to a re-prefill.
     #[serde(default)]
     slot_swap_always: bool,
+    /// A conversation's disk snapshot is rewritten only when it is missing or
+    /// older than this (seconds, default 600). The *restore* still runs on
+    /// every session switch, so llama.cpp always resumes from the last
+    /// checkpoint of a real prefix instead of relying on its RAM prompt cache
+    /// (which it cannot consult once the process or the cache entry is gone).
+    /// Skipping the save does not cost a full prefill: a stale snapshot is
+    /// still a prefix of the conversation, so the restore resumes at its last
+    /// context checkpoint and only the delta is evaluated. It trades a few
+    /// seconds of delta prefill per switch for ~2.5 GiB less NVMe write per
+    /// switch (measured 365 GiB/h with every-turn saves).
+    #[serde(default = "default_snapshot_refresh_secs")]
+    snapshot_refresh_secs: u64,
     /// Answer title-generation prompts with a small local model instead of
     /// forwarding them to the GPU backend. See `is_title_request`.
     #[serde(default)]
@@ -329,6 +352,12 @@ fn default_child_lease_secs() -> u64 {
 }
 fn default_slot_retention_secs() -> u64 {
     7 * 24 * 3600
+}
+/// Default `snapshot_refresh_secs`: rewrite a conversation's disk snapshot at
+/// most every 10 minutes. Matches the new `idle_timeout_secs`, so a snapshot is
+/// never more than one idle window out of date.
+fn default_snapshot_refresh_secs() -> u64 {
+    600
 }
 fn default_slot_max_bytes() -> u64 {
     500 * 1024 * 1024 * 1024
@@ -1320,8 +1349,12 @@ fn loader_main(shared: Arc<Shared>) {
 fn idle_main(shared: Arc<Shared>) {
     let idle_timeout = Duration::from_secs(shared.config.idle_timeout_secs);
     let mut prune_counter = 0u32;
+    let mut refresh_attempts: HashMap<String, Instant> = HashMap::new();
     loop {
         thread::sleep(Duration::from_secs(30));
+        // Periodic snapshot backstop for the conversation resident in the slot
+        // (a session that never switches out would otherwise never re-save).
+        refresh_stale_snapshot(&shared, &mut refresh_attempts);
         // Prune slot snapshots roughly every 2 hours (240 × 30s ticks).
         prune_counter += 1;
         if prune_counter % 240 == 0 {
@@ -1979,6 +2012,57 @@ fn maybe_swap_slot(
         (p, pc, e)
     };
 
+    // A *different conversation* needs a real swap even under the same
+    // scheduling id: sibling subagents share `X-Session-ID` but have different
+    // histories. Only consecutive requests of the same conversation stay warm
+    // in place.
+    let had_prev = slot_holds_other_conversation(prev_conv.as_deref(), prev.as_deref(), conv);
+    let swap_start = Instant::now();
+
+    // Snapshot backstop, *before* any skip decision: keep the outgoing
+    // conversation's disk snapshot fresh enough to be a cheap resume point, but
+    // rewrite it only when it is missing or older than `snapshot_refresh_secs`.
+    // A rewrite costs ~2.5 GiB of NVMe per switch; a stale snapshot costs only
+    // the delta since it was taken (the restore resumes at its last context
+    // checkpoint), so bounded staleness is the cheaper half of that trade.
+    if had_prev {
+        // The outgoing conversation's in-slot KV is worthless if its last
+        // request diverged (title/aux call, undo, edited message): saving it
+        // would replace a good snapshot with garbage. Keep the snapshot and let
+        // that conversation restore it on its next request. A divergent
+        // conversation with no snapshot has nothing to protect, so its live
+        // state is saved instead (see `keep_divergent_snapshot`).
+        let leaving = prev_conv.clone().or_else(|| prev.clone());
+        if let Some(ref leaving) = leaving {
+            let divergent = shared.divergent.lock().unwrap().contains(leaving);
+            let snap_path = Path::new(dir).join(format!("{}.bin", slot_stem(leaving)));
+            let have_snapshot = snap_path.exists();
+            let snap_age = snapshot_age_secs(&snap_path);
+            if keep_divergent_snapshot(divergent, have_snapshot) {
+                eprintln!(
+                    "  slotswap: '{}' — slot holds a divergent prompt, keeping its snapshot",
+                    leaving
+                );
+            } else if have_snapshot && snap_age < shared.config.snapshot_refresh_secs {
+                eprintln!(
+                    "  slotswap: '{}' — snapshot {}s old (refresh {}s), keeping it (no write)",
+                    leaving, snap_age, shared.config.snapshot_refresh_secs
+                );
+            } else {
+                if divergent {
+                    eprintln!(
+                        "  slotswap: '{}' — divergent prompt and no snapshot, saving the live state",
+                        leaving
+                    );
+                }
+                slot_save_restore(port, "save", &format!("{}.bin", slot_stem(leaving)));
+                // The slot's real state is on disk again: whatever made the old
+                // snapshot unusable no longer applies.
+                shared.snapshot_bad.lock().unwrap().remove(leaving.as_str());
+            }
+        }
+    }
+
     // RAM-warm switch: skip the disk round-trip when the incoming session and
     // the outgoing one have both been served under this backend (so their KV may
     // be in its RAM prompt cache) and the whole admitted rotation fits
@@ -2004,13 +2088,6 @@ fn maybe_swap_slot(
         return true;
     }
 
-    // A *different conversation* needs a real swap even under the same
-    // scheduling id: sibling subagents share `X-Session-ID` but have different
-    // histories, so the outgoing state is saved and the incoming one restored.
-    // Only consecutive requests of the same conversation stay warm in place, and
-    // must not self-restore: a restore clears the slot's in-RAM context
-    // checkpoints, which forces a full re-prefill on hybrid-recurrent models.
-    let had_prev = slot_holds_other_conversation(prev_conv.as_deref(), prev.as_deref(), conv);
     // A request from the *same* conversation can still leave the slot
     // untrustworthy: a divergent prompt (undo, edited message, title/aux call)
     // overwrites the KV and its checkpoints, so the conversation's own
@@ -2018,39 +2095,6 @@ fn maybe_swap_slot(
     // that conversation; honour it with a disk restore.
     let known_occupant = had_prev || prev.as_deref() == Some(sid);
     let forced_restore = known_occupant && shared.ram_miss.lock().unwrap().remove(conv);
-    let swap_start = Instant::now();
-    if had_prev {
-        // The outgoing conversation's in-slot KV is worthless if its last
-        // request diverged (title/aux call, undo, edited message): saving it
-        // would replace a good snapshot with garbage. Keep the snapshot and let
-        // that conversation restore it on its next request. A divergent
-        // conversation with no snapshot has nothing to protect, so its live
-        // state is saved instead (see `keep_divergent_snapshot`).
-        let leaving = prev_conv.clone().or_else(|| prev.clone());
-        if let Some(ref leaving) = leaving {
-            let divergent = shared.divergent.lock().unwrap().contains(leaving);
-            let have_snapshot = Path::new(dir)
-                .join(format!("{}.bin", slot_stem(leaving)))
-                .exists();
-            if keep_divergent_snapshot(divergent, have_snapshot) {
-                eprintln!(
-                    "  slotswap: '{}' — slot holds a divergent prompt, keeping its snapshot",
-                    leaving
-                );
-            } else {
-                if divergent {
-                    eprintln!(
-                        "  slotswap: '{}' — divergent prompt and no snapshot, saving the live state",
-                        leaving
-                    );
-                }
-                slot_save_restore(port, "save", &format!("{}.bin", slot_stem(leaving)));
-                // The slot's real state is on disk again: whatever made the old
-                // snapshot unusable no longer applies.
-                shared.snapshot_bad.lock().unwrap().remove(leaving.as_str());
-            }
-        }
-    }
 
     // Restore this conversation's state if we have a snapshot for it and the
     // slot is empty (fresh spawn / post-kill) or holds a different conversation
@@ -2111,6 +2155,84 @@ fn save_current_slot(shared: &Shared, model: &ModelConfig, port: u16) {
     // The snapshot now matches the slot, so a previous "cannot match this
     // client's history" verdict no longer holds.
     shared.snapshot_bad.lock().unwrap().remove(&conv);
+}
+
+/// Refresh the resident slot's disk snapshot when it has gone stale.
+///
+/// The save inside `maybe_swap_slot` only runs at a session/completion switch,
+/// so a conversation that keeps owning the slot never re-saves and its snapshot
+/// can age for hours. This is the periodic backstop: on an idle tick, if the
+/// slot's owner has a snapshot older than `snapshot_refresh_secs`, take the
+/// serial lock **non-blocking** (so no request is executing) and write it.
+///
+/// Note what this does and does not use: llama.cpp exposes no way to serialize
+/// a `--cache-ram` entry, so a cached *other* session cannot be flushed. What is
+/// saveable is the resident slot, which holds the deepest state of its owner —
+/// exactly what the snapshot should contain. So a snapshot is always at most
+/// `snapshot_refresh_secs` old for the session in the slot, and at most one
+/// switch (or one unload) old for the rest.
+fn refresh_stale_snapshot(shared: &Shared, last_attempt: &mut HashMap<String, Instant>) {
+    // Cheap pre-check first, so the only log lines are for a conversation that
+    // genuinely needs a save (no per-tick noise when everything is fresh).
+    let Some(conv) = shared.slot_swap.lock().unwrap().conv.clone() else {
+        return;
+    };
+    let port = match shared.slot.lock().unwrap().active.as_ref() {
+        Some(a) => a.port,
+        None => return,
+    };
+    let Some(model) = shared.config.models.values().find(|m| m.port == port) else {
+        return;
+    };
+    if model.engine != "llamacpp" || model.max_concurrent > 1 {
+        return;
+    }
+    let Some(dir) = &model.slot_save_path else {
+        return;
+    };
+    let stem = slot_stem(&conv);
+    let path = Path::new(dir).join(format!("{}.bin", stem));
+    let age = snapshot_age_secs(&path);
+    if age < shared.config.snapshot_refresh_secs {
+        return;
+    }
+    // A divergent slot holds a foreign prompt: saving it would poison the
+    // conversation's good snapshot.
+    if shared.divergent.lock().unwrap().contains(&conv) {
+        return;
+    }
+    if let Some(t) = last_attempt.get(&conv) {
+        if t.elapsed() < Duration::from_secs(300) {
+            return;
+        }
+    }
+    // A held lock means a request is executing or queued: wait for a quieter
+    // tick rather than delaying it with a multi-GiB write.
+    let age_txt = if age == u64::MAX {
+        "no snapshot".to_string()
+    } else {
+        format!("snapshot {}s old", age)
+    };
+    let Ok(_guard) = shared.llamacpp_lock.try_lock() else {
+        eprintln!(
+            "  slotrefresh: '{}' — {}, but the slot is busy, next tick",
+            conv, age_txt
+        );
+        return;
+    };
+    if shared.slot.lock().unwrap().in_flight > 0 {
+        return;
+    }
+    last_attempt.insert(conv.clone(), Instant::now());
+    if slot_save_restore(port, "save", &format!("{}.bin", stem)) {
+        eprintln!(
+            "  slotrefresh: '{}' — periodic save ({}, refresh {}s)",
+            conv, age_txt, shared.config.snapshot_refresh_secs
+        );
+        shared.snapshot_bad.lock().unwrap().remove(conv.as_str());
+    } else {
+        eprintln!("  slotrefresh: '{}' — periodic save FAILED, backing off", conv);
+    }
 }
 
 /// Prune the disk slot-save directory: drop snapshots older than
