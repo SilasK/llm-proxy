@@ -137,6 +137,29 @@ fn sse_keepalive_bytes() -> Vec<u8> {
     out
 }
 
+/// Interval for the *queue* keepalive. 10s is well under the Cloudflare edge
+/// idle timeout, and a real `data:` event is cheap for a client to ignore.
+const QUEUE_KEEPALIVE_SECS: Duration = Duration::from_secs(10);
+
+/// A syntactically valid, no-op OpenAI streaming chunk used as the queue
+/// heartbeat.
+///
+/// An SSE *comment* would be the obvious choice, but a gateway in front of the
+/// proxy (LiteLLM) parses the upstream stream and only forwards `data:` events,
+/// so comments never reach the client and its headers timeout keeps ticking.
+/// An empty-delta chunk is a real event: gateways forward it, and every
+/// OpenAI-compatible client treats it as a no-op delta.
+fn queue_heartbeat() -> Vec<u8> {
+    let ev = json!({
+        "id": "chatcmpl-queue",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "queue",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": null}]
+    });
+    format!("data: {}\n\n", ev).into_bytes()
+}
+
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
@@ -248,6 +271,16 @@ struct AppConfig {
     /// which the client does not retry.
     #[serde(default = "default_sched_hold_ms")]
     sched_hold_ms: u64,
+    /// How long a *queued streaming* request may wait for a warm spot and the
+    /// GPU slot after the proxy already sent the SSE head. Sending the head up
+    /// front stops the client's headers timeout (`undici`, 300s, NOT retryable)
+    /// from ever starting, and `: keepalive` comments keep the Cloudflare edge
+    /// (which kills ~100s of silence with a 524) fed, so a session can wait its
+    /// turn instead of being dropped. Overschedule sessions freely: they queue
+    /// and are served one after another. On expiry the stream gets an SSE error
+    /// event (the head is already on the wire, so no status code is possible).
+    #[serde(default = "default_queue_max_secs")]
+    queue_max_secs: u64,
     /// How long a client-declared priority lane sticks to a session (renewed on
     /// every request that declares it). After this the session falls back to
     /// normal, so a forgotten `/priority` flag cannot pin the box forever.
@@ -334,6 +367,12 @@ fn default_max_sessions() -> usize {
 /// `hold_ms`, keeps the fallback a retryable 503 instead of an edge timeout.
 fn default_sched_hold_ms() -> u64 {
     85_000
+}
+/// Default `queue_max_secs`: one hour. A queued streaming request keeps its
+/// connection alive with SSE comments, so the only hard limits are the client's
+/// own patience and LiteLLM's `request_timeout` in front of the proxy.
+fn default_queue_max_secs() -> u64 {
+    3600
 }
 fn default_priority_ttl_secs() -> u64 {
     300
@@ -2409,8 +2448,165 @@ fn respond_error(
     let _ = request.respond(resp);
 }
 
-fn respond_503(request: tiny_http::Request, body: String, retry_secs: u64) {
-    respond_error(request, 503, "service_unavailable", &body, Some(retry_secs));
+/// Where a completion response goes.
+///
+/// `Respond` is the normal path: the head is written by tiny_http when the
+/// backend answers. `Stream` means the proxy already took the socket over to
+/// keep a queued request alive (see `begin_sse_stream`), so the 200 +
+/// `text/event-stream` head is on the wire and only body bytes can be written.
+enum Output {
+    Respond(tiny_http::Request),
+    Stream(Box<dyn Write + Send + 'static>),
+}
+
+/// Minimal HTTP/1.1 chunked encoder for the queue path.
+///
+/// The response head is written by hand (it has to exist *before* the wait), so
+/// tiny_http's own chunked encoder is not involved. A close-delimited body is
+/// not an option: HTTP/2 gateways reject it (Cloudflare closes the stream with
+/// INTERNAL_ERROR) and an in-path proxy can end up buffering the whole stream.
+struct ChunkedWriter {
+    inner: Box<dyn Write + Send + 'static>,
+    finished: bool,
+}
+
+impl ChunkedWriter {
+    fn new(inner: Box<dyn Write + Send + 'static>) -> Self {
+        ChunkedWriter {
+            inner,
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.finished {
+            let _ = self.inner.write_all(b"0\r\n\r\n");
+            let _ = self.inner.flush();
+            self.finished = true;
+        }
+    }
+}
+
+impl Write for ChunkedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.inner
+            .write_all(format!("{:x}\r\n", buf.len()).as_bytes())?;
+        self.inner.write_all(buf)?;
+        self.inner.write_all(b"\r\n")?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Drop for ChunkedWriter {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Take over the connection and put an SSE response head on the wire *before*
+/// the request waits for a slot.
+///
+/// This is what lets sessions queue instead of dying: `undici` (opencode's
+/// fetch) aborts a request that has received no response headers after 300s,
+/// and that abort is not retryable. Once the head is out, that timer stops; the
+/// body stays open for as long as the queue needs it and the client just waits
+/// for events.
+fn begin_sse_stream(request: tiny_http::Request) -> Option<Box<dyn Write + Send + 'static>> {
+    let mut raw = request.into_writer();
+    let head: &[u8] = b"HTTP/1.1 200 OK\r\n\
+Content-Type: text/event-stream\r\n\
+Cache-Control: no-cache\r\n\
+Transfer-Encoding: chunked\r\n\
+X-Accel-Buffering: no\r\n\r\n";
+    // The head itself is written raw; only the body is chunk-framed.
+    if raw.write_all(head).is_err() {
+        return None;
+    }
+    let mut w = ChunkedWriter::new(raw);
+    if w.write_all(&queue_heartbeat()).is_err() || w.flush().is_err() {
+        return None;
+    }
+    Some(Box::new(w))
+}
+
+/// One SSE comment batch, flushed so it reaches the client (and the edge)
+/// immediately.
+fn pump_queue_keepalive(w: &mut (dyn Write + Send)) -> bool {
+    w.write_all(&queue_heartbeat()).is_ok() && w.flush().is_ok()
+}
+
+/// Sink for an error once the request may already be streaming. With the SSE
+/// head on the wire a status code is no longer possible, so emit an
+/// OpenAI-shaped error event (clients surface it as a failed request) and close
+/// the stream; otherwise respond normally.
+fn fail_out(
+    request: Option<tiny_http::Request>,
+    queued: &mut Option<Box<dyn Write + Send + 'static>>,
+    status: u16,
+    etype: &str,
+    message: &str,
+    retry_secs: Option<u64>,
+) {
+    if let Some(w) = queued.as_mut() {
+        let payload = json!({
+            "error": {
+                "type": etype,
+                "message": message,
+                "retryable": retry_secs.is_some(),
+            }
+        });
+        let _ = write!(w, "data: {}\n\n", payload);
+        let _ = w.flush();
+        return;
+    }
+    if let Some(r) = request {
+        respond_error(r, status, etype, message, retry_secs);
+    }
+}
+
+/// `fail_out` for the usual busy/unavailable case.
+fn fail_503(
+    request: Option<tiny_http::Request>,
+    queued: &mut Option<Box<dyn Write + Send + 'static>>,
+    body: &str,
+    retry_secs: u64,
+) {
+    fail_out(
+        request,
+        queued,
+        503,
+        "service_unavailable",
+        body,
+        Some(retry_secs),
+    );
+}
+
+/// Move the request into an `Output`: the untouched HTTP request when we still
+/// own the head, else the socket the queue path already took over.
+fn take_out(
+    request: &mut Option<tiny_http::Request>,
+    queued: &mut Option<Box<dyn Write + Send + 'static>>,
+) -> Option<Output> {
+    match request.take() {
+        Some(r) => Some(Output::Respond(r)),
+        None => queued.take().map(Output::Stream),
+    }
+}
+
+/// True when the body asks for an SSE stream (`"stream": true`). Only those can
+/// be queued: a buffered JSON client cannot be kept alive with SSE comments.
+fn body_wants_stream(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("stream").and_then(Value::as_bool))
+        .unwrap_or(false)
 }
 
 /// Reader wrapper that runs a callback once the stream is exhausted (or
@@ -2836,7 +3032,9 @@ impl Drop for KeepAliveReader {
 
 fn forward_llm(
     shared: Arc<Shared>,
-    request: tiny_http::Request,
+    out: Output,
+    req_method: Method,
+    client_headers: Vec<(String, String)>,
     path: &str,
     body: Vec<u8>,
     key: &str,
@@ -2878,8 +3076,7 @@ fn forward_llm(
     let _claim = claim;
 
     let mut headers: Vec<(String, String)> = Vec::new();
-    for h in request.headers() {
-        let f = h.field.as_str().as_str();
+    for (f, v) in client_headers {
         // The Bearer token must not land in vLLM access logs. Hop-by-hop
         // headers (content-length/transfer-encoding/connection/accept-encoding)
         // are NOT forwarded: ureq sets correct framing for the rewritten body
@@ -2891,12 +3088,12 @@ fn forward_llm(
             && !f.eq_ignore_ascii_case("Connection")
             && !f.eq_ignore_ascii_case("Accept-Encoding")
         {
-            headers.push((f.to_string(), h.value.as_str().to_string()));
+            headers.push((f, v));
         }
     }
 
     let backend_url = format!("http://127.0.0.1:{}{}", port, path);
-    let method = method_str(request.method());
+    let method = method_str(&req_method);
     let start = Instant::now();
     let sid_tag = session
         .as_deref()
@@ -3082,18 +3279,44 @@ fn forward_llm(
                 None => body_reader,
             };
             // Tee the client-visible response to disk when capturing.
-            let body_reader: Box<dyn Read + Send> = match capture {
+            let mut body_reader: Box<dyn Read + Send> = match capture {
                 Some(cap) => Box::new(CaptureReader::new(body_reader, cap)),
                 None => body_reader,
             };
-            let response = Response::new(
-                StatusCode(status as u16),
-                hdrs,
-                body_reader,
-                None,
-                None,
-            );
-            let _ = request.respond(response);
+            match out {
+                Output::Respond(request) => {
+                    let response = Response::new(
+                        StatusCode(status as u16),
+                        hdrs,
+                        body_reader,
+                        None,
+                        None,
+                    );
+                    let _ = request.respond(response);
+                }
+                Output::Stream(mut w) => {
+                    // Queued request: the 200 + `text/event-stream` head is
+                    // already on the wire, so a backend status cannot be
+                    // forwarded anymore. A normal SSE body streams straight
+                    // through (the KeepAliveReader wrapper injects comments
+                    // during backend silence); anything else becomes an SSE
+                    // error event so the client fails instead of hanging.
+                    if (200..300).contains(&status) && is_sse {
+                        let _ = io::copy(&mut body_reader, &mut w);
+                    } else {
+                        let mut raw = String::new();
+                        let _ = body_reader.by_ref().take(8 * 1024).read_to_string(&mut raw);
+                        let payload = json!({
+                            "error": {
+                                "type": "upstream_error",
+                                "message": format!("Backend returned HTTP {}: {}", status, raw.trim()),
+                            }
+                        });
+                        let _ = write!(w, "data: {}\n\n", payload);
+                    }
+                    let _ = w.flush();
+                }
+            }
             eprintln!(
                 "  done[{}] — {} ({}s total, status {}){}",
                 method,
@@ -3107,13 +3330,25 @@ fn forward_llm(
             let elapsed = start.elapsed();
             eprintln!("  err[{}] — {} ({}s): {}{}", method, backend_url, elapsed.as_secs(), e, sid_tag);
             decr();
-            respond_error(
-                request,
-                502,
-                "upstream_error",
-                &format!("Backend error: {}", e),
-                None,
-            );
+            match out {
+                Output::Respond(request) => respond_error(
+                    request,
+                    502,
+                    "upstream_error",
+                    &format!("Backend error: {}", e),
+                    None,
+                ),
+                Output::Stream(mut w) => {
+                    let payload = json!({
+                        "error": {
+                            "type": "upstream_error",
+                            "message": format!("Backend error: {}", e),
+                        }
+                    });
+                    let _ = write!(w, "data: {}\n\n", payload);
+                    let _ = w.flush();
+                }
+            }
         }
     }
 }
@@ -3326,23 +3561,48 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, us
         None => Priority::Normal,
     };
 
+    // Client-facing request metadata is captured *before* any path can take the
+    // socket over (`begin_sse_stream`), so forwarding does not need the
+    // `tiny_http::Request` itself.
+    let req_method = request.method().clone();
+    let client_headers: Vec<(String, String)> = request
+        .headers()
+        .iter()
+        .map(|h| {
+            (
+                h.field.as_str().as_str().to_string(),
+                h.value.as_str().to_string(),
+            )
+        })
+        .collect();
+
+    // Can this request wait in the queue? Only a streaming client can be kept
+    // alive with SSE comments, and only while the model is actually serving
+    // (a loading/cold backend keeps its own shorter hold + 503 path).
+    let serving_now = {
+        let s = shared.slot.lock().unwrap();
+        !s.loading && s.active.is_some()
+    };
+    let client_can_queue = serving_now && body_wants_stream(&body);
+    // `req_slot` is `None` once the queue path has written the SSE head; from
+    // then on all responses go through `queued`.
+    let mut req_slot: Option<tiny_http::Request> = Some(request);
+    let mut queued: Option<Box<dyn Write + Send + 'static>> = None;
+
     // llamacpp engine: a model with `max_concurrent > 1` (e.g. llama-server
     // `-np 2`) runs that many sessions simultaneously via a permit counter;
     // beyond that, 503 + Retry-After. Serial fallbacks (max_concurrent = 1)
     // use the session scheduler: a small set of admitted sessions keeps warm
-    // KV-cache spots (never 503'd, they hold on the lock), and outsiders get
-    // escalating 503 backoff until a spot frees.
+    // KV-cache spots (never 503'd, they hold on the lock), and outsiders queue
+    // behind them.
     //
-    // Outsider policy: only a session that has NEVER been admitted gets a single
-    // immediate 503 (so the client sees "busy" at once); everyone else — any
-    // previously-warm session or an already-503'd newcomer — is HELD server-side
-    // (queued) until a warm spot frees or `sched_hold_ms` elapses, then served.
-    // This survives clients with a fixed retry budget (opencode caps at 5) — the
-    // hold spans the `lease_secs` window, so the request is already queued when a
-    // busy warm set frees up instead of bouncing 503s. If the busy window outlasts
-    // `sched_hold_ms`, a retryable 503 + Retry-After is sent so the client's retry
-    // loop re-queues it (an indefinite hold would trip the client headers timeout,
-    // which is NOT retried and kills the request).
+    // Queue policy: a streaming request that cannot be admitted right away gets
+    // the SSE head immediately and is then held server-side, fed with
+    // `: keepalive` comments, until a warm spot and the GPU slot free up. The
+    // head stops the client's headers timeout (undici 300s, not retryable) and
+    // the comments stop the Cloudflare edge (524 on ~100s of silence), so
+    // sessions can be overscheduled: send N, they run semi-sequentially and all
+    // finish. Non-streaming clients keep the bounded hold + retryable 503.
     let _serial = if model.engine == "llamacpp" && model.max_concurrent <= 1 {
         // One silent-window budget for the whole wait: admission hold plus the
         // serial-lock wait must fit under the Cloudflare no-bytes timeout.
@@ -3354,17 +3614,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, us
             starvation: Duration::from_secs(shared.config.starvation_secs),
         };
         if let Some(ref sid) = sid {
-            // A session with a disk KV snapshot (it survived an idle unload /
-            // proxy restart that cleared `seen`) is still warm and must never
-            // get the newcomer 503.
-            let disk_warm = session_has_disk_state(&model, sid, conv.as_deref());
             let mut sc = shared.sched.lock().unwrap();
-            // Was this session already told to wait? `seen` is sticky: anyone
-            // ever admitted (or already 503'd once) is held here, so a returning
-            // previously-warm session never sees a fresh 503.
-            let is_retry = sc.outsiders.iter().any(|s| s == sid)
-                || sc.seen.iter().any(|s| s == sid)
-                || disk_warm;
             let (admit, retry) =
                 sched_admit(
                     &mut sc,
@@ -3384,9 +3634,10 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, us
                     "  reject[sched] 503 (session '{}' prio=background, warm set busy, retry {}s)",
                     sid, retry
                 );
-                respond_503(
-                    request,
-                    format!(
+                fail_503(
+                    req_slot.take(),
+                    &mut queued,
+                    &format!(
                         "Busy: background lane yields to interactive sessions. Retry in {}s.",
                         retry
                     ),
@@ -3394,121 +3645,175 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, us
                 );
                 return;
             }
-            // High never gets the first-collision 503: it is always held, so an
-            // interactive turn waits for the slot instead of being bounced.
-            let holds_on_first = priority == Priority::High;
-            if !admit && !is_retry && !holds_on_first {
-                // First collision ever for a brand-new session: one immediate 503
-                // so the client knows the warm set is busy; retries are held below.
-                drop(sc);
-                eprintln!(
-                    "  reject[sched] 503 (session '{}' prio={} collides, retry {}s)",
-                    sid,
-                    priority.as_str(),
-                    retry
-                );
-                respond_503(
-                    request,
-                    format!(
-                        "Busy: the active sessions have priority. Retry in {}s.",
-                        retry
-                    ),
-                    retry,
-                );
-                return;
-            }
             if !admit {
-                // Retry: hold the request until a warm spot frees, but only up
-                // to `sched_hold_ms`. Any session reaching here is `seen` (it is
-                // previously-warm or got its one 503 already), so it is never
-                // bounced with the newcomer 503 — but an indefinite hold would
-                // let the client's HTTP stack abort on its headers timeout
-                // (undici `Headers Timeout Error`, default 300s), which is NOT
-                // retried and silently kills the session's request. So once the
-                // cap elapses we send a retryable 503 + Retry-After: the client
-                // retries (503 is retryable), re-enters as a seen session, and is
-                // held again — a ~4-5min probe cadence until a warm spot frees.
+                // Queue it. A streaming client gets the SSE head *now*, so its
+                // headers timeout never starts and the connection stays usable
+                // while it waits; a non-streaming client keeps the old bounded
+                // hold and the retryable 503 fallback.
+                if client_can_queue && queued.is_none() {
+                    match req_slot.take().and_then(begin_sse_stream) {
+                        Some(w) => {
+                            queued = Some(w);
+                            eprintln!(
+                                "  queue: '{}' prio={} — SSE head sent, waiting for a warm spot",
+                                sid,
+                                priority.as_str()
+                            );
+                        }
+                        None => return, // client already gone
+                    }
+                }
+                let hold_start = Instant::now();
+                let hold_cap = if queued.is_some() {
+                    Duration::from_secs(shared.config.queue_max_secs)
+                } else {
+                    Duration::from_millis(shared.config.sched_hold_ms)
+                };
+                let mut admitted = false;
+                let mut last_ping = Instant::now();
                 // Wake on scheduler changes; poll on a 250ms cadence (covers
                 // lease-lapse eviction, which has no notification).
-                let hold_start = Instant::now();
-                let hold_cap = Duration::from_millis(shared.config.sched_hold_ms);
-                let mut admitted = false;
                 while !admitted && hold_start.elapsed() < hold_cap {
-                    let (guard, _) = shared.sched_cv.wait_timeout(sc, Duration::from_millis(250)).unwrap();
+                    let (guard, _) = shared
+                        .sched_cv
+                        .wait_timeout(sc, Duration::from_millis(250))
+                        .unwrap();
                     sc = guard;
-                    let (a, _) =
-                        sched_admit(
-                    &mut sc,
-                    sid,
-                    conv.as_deref(),
-                    shared.config.max_sessions,
-                    priority,
-                    &policy,
-                    is_root,
-                    Duration::from_secs(shared.config.child_lease_secs),
-                );
+                    let (a, _) = sched_admit(
+                        &mut sc,
+                        sid,
+                        conv.as_deref(),
+                        shared.config.max_sessions,
+                        priority,
+                        &policy,
+                        is_root,
+                        Duration::from_secs(shared.config.child_lease_secs),
+                    );
                     admitted = a;
+                    if !admitted && last_ping.elapsed() >= QUEUE_KEEPALIVE_SECS {
+                        let alive = match queued.as_mut() {
+                            Some(w) => pump_queue_keepalive(w.as_mut()),
+                            None => true,
+                        };
+                        if !alive {
+                            // The client closed the tab: release the queue slot
+                            // instead of holding a warm-spot reservation for it.
+                            eprintln!("  queue: '{}' disconnected while waiting", sid);
+                            shared.sched_cv.notify_all();
+                            return;
+                        }
+                        last_ping = Instant::now();
+                    }
                 }
                 shared.sched_cv.notify_all();
                 drop(sc);
                 if !admitted {
                     eprintln!(
-                        "  reject[sched] 503 (session '{}' prio={} held {:.0}s, warm set still busy, retry {}s)",
+                        "  reject[sched] queue expired (session '{}' prio={} waited {:.0}s)",
                         sid,
                         priority.as_str(),
-                        hold_cap.as_secs_f64(),
-                        model.retry_secs
+                        hold_start.elapsed().as_secs_f64()
                     );
-                    respond_503(
-                        request,
-                        format!(
-                            "Busy: the active sessions still have priority. Retry in {}s.",
-                            model.retry_secs
+                    fail_503(
+                        req_slot.take(),
+                        &mut queued,
+                        &format!(
+                            "Busy: no warm spot freed within {}s. Retry later.",
+                            shared.config.queue_max_secs
                         ),
                         model.retry_secs,
                     );
                     return;
                 }
-                // Visibility for the hold path: a long wait is the other way a
-                // client can hit the Cloudflare 524 (no bytes until we forward),
-                // so log how long the collision actually lasted.
                 eprintln!(
-                    "  sched: held '{}' (prio {}) {:.0}s, then admitted",
+                    "  sched: held '{}' (prio {}) {:.0}s, then admitted{}",
                     sid,
                     priority.as_str(),
-                    hold_start.elapsed().as_secs_f64()
+                    hold_start.elapsed().as_secs_f64(),
+                    if queued.is_some() { " (queued stream)" } else { "" }
                 );
             } else {
                 shared.sched_cv.notify_all();
                 drop(sc);
             }
         }
-        // Bounded lock wait. The slot is single and a generation can run for
-        // minutes (measured 167s), during which a queued request sends nothing:
-        // that is a guaranteed 524 at the edge / headers timeout at the client,
-        // and neither is retried. Hand it back as a retryable 503 instead, so
-        // the client (or LiteLLM in front of it) retries with fresh timers.
+        // GPU-slot wait. The slot is single and a generation can run for
+        // minutes, so a queued request is *kept alive* (SSE head already sent,
+        // `: keepalive` comments every 10s) until the slot frees, and then runs.
+        // A non-queued client (no session id, non-streaming) keeps the bounded
+        // wait + retryable 503, because nothing is on the wire to keep it alive.
         let hold_cap = Duration::from_millis(shared.config.sched_hold_ms);
         let budget = hold_cap
             .saturating_sub(wait_start.elapsed())
             .max(Duration::from_secs(5));
-        let Some(guard) = lock_timeout(&shared.llamacpp_lock, budget) else {
-            eprintln!(
-                "  reject[lock] 503 (session '{}' prio={} waited {:.0}s for the slot, retry {}s)",
-                sid.as_deref().unwrap_or("-"),
-                priority.as_str(),
-                wait_start.elapsed().as_secs_f64(),
-                model.retry_secs
-            );
-            respond_503(
-                request,
-                format!(
-                    "Busy: the GPU slot is still running another request. Retry in {}s.",
+        let guard = if queued.is_some() {
+            let cap = Duration::from_secs(shared.config.queue_max_secs);
+            let mut last_ping = Instant::now();
+            let mut got = None;
+            while got.is_none() && wait_start.elapsed() < cap {
+                match shared.llamacpp_lock.try_lock() {
+                    Ok(g) => got = Some(g),
+                    Err(_) => {
+                        if last_ping.elapsed() >= QUEUE_KEEPALIVE_SECS {
+                            let alive = match queued.as_mut() {
+                                Some(w) => pump_queue_keepalive(w.as_mut()),
+                                None => true,
+                            };
+                            if !alive {
+                                eprintln!(
+                                    "  queue: session '{}' disconnected while waiting for the GPU slot",
+                                    sid.as_deref().unwrap_or("-")
+                                );
+                                return;
+                            }
+                            last_ping = Instant::now();
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+            match got {
+                Some(g) => g,
+                None => {
+                    eprintln!(
+                        "  reject[lock] queue expired (session '{}' prio={} waited {:.0}s)",
+                        sid.as_deref().unwrap_or("-"),
+                        priority.as_str(),
+                        wait_start.elapsed().as_secs_f64()
+                    );
+                    fail_503(
+                        req_slot.take(),
+                        &mut queued,
+                        &format!(
+                            "Busy: the GPU slot stayed busy for {}s. Retry later.",
+                            shared.config.queue_max_secs
+                        ),
+                        model.retry_secs,
+                    );
+                    return;
+                }
+            }
+        } else {
+            let Some(guard) = lock_timeout(&shared.llamacpp_lock, budget) else {
+                eprintln!(
+                    "  reject[lock] 503 (session '{}' prio={} waited {:.0}s for the slot, retry {}s)",
+                    sid.as_deref().unwrap_or("-"),
+                    priority.as_str(),
+                    wait_start.elapsed().as_secs_f64(),
                     model.retry_secs
-                ),
-                model.retry_secs,
-            );
-            return;
+                );
+                fail_503(
+                    req_slot.take(),
+                    &mut queued,
+                    &format!(
+                        "Busy: the GPU slot is still running another request. Retry in {}s.",
+                        model.retry_secs
+                    ),
+                    model.retry_secs,
+                );
+                return;
+            };
+            guard
         };
         // The request that acquires the serial lock is the one executing:
         // protect it from eviction and renew its lease.
@@ -3540,9 +3845,10 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, us
                     shared.config.sched_hold_ms as f64 / 1000.0,
                     model.retry_secs
                 );
-                respond_503(
-                    request,
-                    format!(
+                fail_503(
+                    req_slot.take(),
+                    &mut queued,
+                    &format!(
                         "Busy: all {} sessions in use. Retry in {}s.",
                         model.max_concurrent, model.retry_secs
                     ),
@@ -3588,9 +3894,14 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, us
                 Some(s) => maybe_swap_slot(&shared, &model, s, conv.as_deref(), port),
                 None => false,
             };
+            let Some(out) = take_out(&mut req_slot, &mut queued) else {
+                return;
+            };
             forward_llm(
                 Arc::clone(&shared),
-                request,
+                out,
+                req_method.clone(),
+                client_headers.clone(),
                 &path,
                 body,
                 &key,
@@ -3628,9 +3939,14 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, us
                         Some(s) => maybe_swap_slot(&shared, &model, s, conv.as_deref(), port),
                         None => false,
                     };
+                    let Some(out) = take_out(&mut req_slot, &mut queued) else {
+                        return;
+                    };
                     forward_llm(
                         Arc::clone(&shared),
-                        request,
+                        out,
+                        req_method.clone(),
+                        client_headers.clone(),
                         &path,
                         body,
                         &key,
@@ -3665,7 +3981,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, us
                         hold.as_secs(),
                         sid_ctx
                     );
-                    respond_503(request, msg, retry_s);
+                    fail_503(req_slot.take(), &mut queued, &msg, retry_s);
                 }
             }
         }
@@ -3690,9 +4006,14 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, us
                             Some(s) => maybe_swap_slot(&shared, &model, s, conv.as_deref(), port),
                             None => false,
                         };
+                        let Some(out) = take_out(&mut req_slot, &mut queued) else {
+                            return;
+                        };
                         forward_llm(
                             Arc::clone(&shared),
-                            request,
+                            out,
+                            req_method.clone(),
+                            client_headers.clone(),
                             &path,
                             body,
                             &key,
@@ -3727,7 +4048,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, us
                             hold.as_secs(),
                             sid_ctx
                         );
-                        respond_503(request, msg, retry_s);
+                        fail_503(req_slot.take(), &mut queued, &msg, retry_s);
                     }
                 }
             } else {
@@ -3737,9 +4058,10 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, us
                     .map(|s| format!(" session '{}'", s))
                     .unwrap_or_default();
                 eprintln!("  reject 503 (already loading {}){}", key, sid_ctx);
-                respond_503(
-                    request,
-                    format!(
+                fail_503(
+                    req_slot.take(),
+                    &mut queued,
+                    &format!(
                         "Model '{}' is loading. Retry in {}s.",
                         model.name, retry_s
                     ),
