@@ -2,8 +2,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -140,6 +140,15 @@ fn sse_keepalive_bytes() -> Vec<u8> {
 /// Interval for the *queue* keepalive. 10s is well under the Cloudflare edge
 /// idle timeout, and a real `data:` event is cheap for a client to ignore.
 const QUEUE_KEEPALIVE_SECS: Duration = Duration::from_secs(10);
+
+/// Prefill guard: how long to wait for the backend's own cache-decision line
+/// (`cached n_tokens`) before giving up and streaming as-is. llama-server
+/// writes it ~15ms after accepting the task, before any prefill is billed.
+const PREFILL_GUARD_WAIT: Duration = Duration::from_millis(2500);
+const PREFILL_GUARD_POLL: Duration = Duration::from_millis(50);
+/// A RAM-skip counts as missed when less than half of the prompt was reused.
+/// Same threshold as the post-hoc divergence guard.
+const PREFILL_GUARD_MIN_REUSE: f64 = 0.5;
 
 /// A syntactically valid, no-op OpenAI streaming chunk used as the queue
 /// heartbeat.
@@ -3030,6 +3039,181 @@ impl Drop for KeepAliveReader {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Prefill guard: read llama-server's own cache decision from its log
+// ---------------------------------------------------------------------------
+
+/// Incremental reader over a llama-server log.
+///
+/// A few ms after accepting a task, llama-server logs how much of the prompt it
+/// reused (`task.n_tokens = N` then `cached n_tokens = C`) and it continues
+/// prefilling either way. That line is the only *early* signal that a RAM-warm
+/// skip actually missed; without it the proxy cannot know until the response's
+/// usage block arrives, long after the prefill was paid.
+struct LogTail {
+    file: Option<File>,
+    pending: Vec<u8>,
+    last_task: u64,
+    decision: Option<(u64, u64, u64)>, // (task, n_tokens, cached)
+    prompt_of: Option<(u64, u64)>,     // (task, n_tokens) awaiting its cached line
+}
+
+impl LogTail {
+    fn new(path: &str) -> Self {
+        let mut t = LogTail {
+            file: None,
+            pending: Vec::new(),
+            last_task: 0,
+            decision: None,
+            prompt_of: None,
+        };
+        t.open(path);
+        t
+    }
+
+    fn open(&mut self, path: &str) {
+        self.file = File::open(path).ok().and_then(|mut f| {
+            f.seek(SeekFrom::End(0)).ok()?;
+            Some(f)
+        });
+    }
+
+    /// Read whatever was appended since the last poll, process complete lines.
+    fn poll(&mut self) {
+        let Some(f) = self.file.as_mut() else {
+            return;
+        };
+        let mut chunk = Vec::new();
+        match f.read_to_end(&mut chunk) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(_) => {
+                self.file = None;
+                return;
+            }
+        }
+        self.pending.extend_from_slice(&chunk);
+        let mut start = 0;
+        for i in 0..self.pending.len() {
+            if self.pending[i] == b'\n' {
+                let line = self.pending[start..i].to_vec();
+                start = i + 1;
+                self.process(&line);
+            }
+        }
+        if start > 0 {
+            self.pending.drain(..start);
+        }
+        if self.pending.len() > 64 * 1024 {
+            self.pending.clear();
+        }
+    }
+
+    fn process(&mut self, line: &[u8]) {
+        let s = String::from_utf8_lossy(line);
+        let Some(task) = task_id(&s) else {
+            return;
+        };
+        if task > self.last_task {
+            self.last_task = task;
+        }
+        if s.contains("new prompt") {
+            if let Some(n) = counter_after(&s, "task.n_tokens = ") {
+                self.prompt_of = Some((task, n));
+            }
+        }
+        if let Some(c) = counter_after(&s, "cached n_tokens = ") {
+            if let Some((t, n)) = self.prompt_of {
+                if t == task {
+                    self.decision = Some((task, n, c));
+                }
+            }
+        }
+    }
+}
+
+/// Parse the `| task <id> |` field of a llama-server log line.
+fn task_id(line: &str) -> Option<u64> {
+    let i = line.find("| task ")? + "| task ".len();
+    let rest = &line[i..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse::<u64>().ok()
+}
+
+/// Parse the integer that starts at `needle` (e.g. `cached n_tokens = `).
+fn counter_after(line: &str, needle: &str) -> Option<u64> {
+    let i = line.find(needle)? + needle.len();
+    let rest = &line[i..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse::<u64>().ok()
+}
+
+fn with_log_tail<R>(path: &str, f: impl FnOnce(&mut LogTail) -> R) -> R {
+    use std::sync::OnceLock;
+    static TAILS: OnceLock<Mutex<HashMap<String, LogTail>>> = OnceLock::new();
+    let map = TAILS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    let tail = guard
+        .entry(path.to_string())
+        .or_insert_with(|| LogTail::new(path));
+    f(tail)
+}
+
+/// True when the backend slot is not processing a task.
+fn slot_idle(port: u16) -> bool {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(2))
+        .timeout(Duration::from_secs(3))
+        .build();
+    match agent.get(&format!("http://127.0.0.1:{}/slots", port)).call() {
+        Ok(resp) => {
+            let mut body = String::new();
+            let _ = resp.into_reader().read_to_string(&mut body);
+            !body.contains("\"is_processing\":true")
+        }
+        // Older backend without /slots: nothing to wait for.
+        Err(_) => true,
+    }
+}
+
+fn wait_slot_idle(port: u16, cap: Duration) -> bool {
+    let deadline = Instant::now() + cap;
+    while Instant::now() < deadline {
+        if slot_idle(port) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// Wait for this request's cache decision in the backend log and return
+/// `(n_tokens, cached)`. `base_task` is the highest task id seen before the
+/// request was sent, so a stale line from the previous request cannot be
+/// mistaken for this one.
+fn watch_prefill(model: &ModelConfig, base_task: u64) -> Option<(u64, u64)> {
+    let path = model.log_path.as_deref()?;
+    let deadline = Instant::now() + PREFILL_GUARD_WAIT;
+    while Instant::now() < deadline {
+        let found = with_log_tail(path, |t| {
+            t.poll();
+            t.decision.filter(|(id, _, _)| *id > base_task)
+        });
+        if let Some((_, n, c)) = found {
+            return Some((n, c));
+        }
+        thread::sleep(PREFILL_GUARD_POLL);
+    }
+    None
+}
+
 fn forward_llm(
     shared: Arc<Shared>,
     out: Output,
@@ -3112,28 +3296,110 @@ fn forward_llm(
         method, backend_url, key, sid_tag, prio_tag, desc_tag, user_tag
     );
 
-    // Optional raw capture (env `LLM_PROXY_CAPTURE_DIR`). The request body is
-    // written now; the response is teed and the completion line (with the
-    // backend-reported cached_tokens) is written when the reader drops.
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout(Duration::from_secs(7200))
+        .build();
+    let send = || {
+        let mut req = agent.request(method, &backend_url);
+        for (k, v) in &headers {
+            req = req.set(k, v);
+        }
+        if out_body.is_empty() {
+            req.call()
+        } else {
+            req.send_bytes(&out_body)
+        }
+    };
+
+    // Prefill guard. Only meaningful when the proxy took the RAM-warm shortcut:
+    // that is the one case where it expected a cache hit and could be wrong.
+    // (Set `LLM_PROXY_PREFILL_GUARD_ALWAYS=1` to force it for testing.)
+    let model_ref = shared.config.models.get(key);
+    let guard_armed = model_ref
+        .map(|m| {
+            (ram_skipped || env::var_os("LLM_PROXY_PREFILL_GUARD_ALWAYS").is_some())
+                && m.max_concurrent <= 1
+                && m.log_path.is_some()
+                && m.slot_save_path.is_some()
+        })
+        .unwrap_or(false);
+    let base_task = if guard_armed {
+        model_ref
+            .and_then(|m| m.log_path.as_deref())
+            .map(|p| {
+                with_log_tail(p, |t| {
+                    t.poll();
+                    t.decision = None;
+                    t.last_task
+                })
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut result = send();
+
+    let early = if guard_armed {
+        match &result {
+            Ok(resp)
+                if resp.status() == 200
+                    && resp
+                        .header("content-type")
+                        .map(|c| c.contains("text/event-stream"))
+                        .unwrap_or(false) =>
+            {
+                model_ref.and_then(|m| watch_prefill(m, base_task))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if let Some((n_tokens, cached)) = early {
+        if (n_tokens as f64) >= DIVERGENCE_MIN_PROMPT as f64
+            && (cached as f64) < (n_tokens as f64) * PREFILL_GUARD_MIN_REUSE
+        {
+            eprintln!(
+                "  prefill-guard: '{}' RAM skip missed (cached {} of {} tokens) — abort, restore, resend",
+                session.as_deref().unwrap_or("-"),
+                cached,
+                n_tokens
+            );
+            // Dropping the response closes the backend connection; llama-server
+            // cancels the task on disconnect (verified: releases ~0.3s later).
+            drop(result);
+            if let (Some(conv), Some(m)) = (snap.as_deref().or(session.as_deref()), model_ref) {
+                shared.ram_miss.lock().unwrap().insert(conv.to_string());
+                if let Some(dir) = &m.slot_save_path {
+                    let stem = slot_stem(conv);
+                    let snap_path = Path::new(dir).join(format!("{}.bin", stem));
+                    if snap_path.exists() && wait_slot_idle(port, Duration::from_secs(5)) {
+                        if slot_save_restore(port, "restore", &format!("{}.bin", stem)) {
+                            shared.divergent.lock().unwrap().remove(conv);
+                            shared
+                                .restore_applied
+                                .lock()
+                                .unwrap()
+                                .insert(conv.to_string());
+                            eprintln!("  prefill-guard: restored '{}' — resending", stem);
+                        }
+                    }
+                }
+            }
+            result = send();
+        }
+    }
+
+    // Optional raw capture (env `LLM_PROXY_CAPTURE_DIR`). Started after the
+    // guard so an aborted attempt cannot leave an empty capture behind.
     let capture = shared
         .capture_dir
         .as_deref()
         .and_then(|dir| capture_start(dir, &out_body, session.as_deref(), slot, &desc, key));
     let capture_cached = capture.as_ref().map(|c| Arc::clone(&c.cached));
-
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(7200))
-        .build();
-    let mut req = agent.request(method, &backend_url);
-    for (k, v) in &headers {
-        req = req.set(k, v);
-    }
-    let result = if out_body.is_empty() {
-        req.call()
-    } else {
-        req.send_bytes(&out_body)
-    };
 
     let shared_d = Arc::clone(&shared);
     let key_d = key.to_string();
@@ -3589,6 +3855,46 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, us
     let mut req_slot: Option<tiny_http::Request> = Some(request);
     let mut queued: Option<Box<dyn Write + Send + 'static>> = None;
 
+    // Warm-spot cap for THIS request, bounded by the RAM prompt-cache budget
+    // rather than only by a session count. Admitting a session whose KV cannot
+    // coexist with the others in `--cache-ram` just evicts one of them, and
+    // that session then misses on return (a full re-prefill). Long sessions
+    // are 5-6 GiB each, so three of them overflow the 16 GiB cache; the median
+    // session is ~1.1 GiB and three still fit. So: keep the configured cap
+    // while the admitted set (plus this request) fits 90% of the cache, and
+    // stop growing once it does not.
+    let warm_cap = {
+        let configured = shared.config.max_sessions;
+        match (cache_ram_mib(&model), sid.as_deref()) {
+            (Some(mib), Some(cand)) => {
+                let admitted: Vec<String> = {
+                    let sc = shared.sched.lock().unwrap();
+                    sc.admitted.iter().cloned().collect()
+                };
+                let mut ids = admitted.clone();
+                if !ids.iter().any(|s| s == cand) {
+                    ids.push(cand.to_string());
+                }
+                let total: u64 = ids.iter().map(|s| snapshot_bytes(&model, s)).sum();
+                let budget = mib.saturating_mul(1024 * 1024) / 100 * 90;
+                if total > budget && !admitted.is_empty() {
+                    let cap = admitted.len().max(1).min(configured);
+                    eprintln!(
+                        "  sched: warm cap {} (admitted {} + this session = {} GiB > {} GiB cache budget)",
+                        cap,
+                        admitted.len(),
+                        total / (1024 * 1024 * 1024),
+                        budget / (1024 * 1024 * 1024)
+                    );
+                    cap
+                } else {
+                    configured
+                }
+            }
+            _ => configured,
+        }
+    };
+
     // llamacpp engine: a model with `max_concurrent > 1` (e.g. llama-server
     // `-np 2`) runs that many sessions simultaneously via a permit counter;
     // beyond that, 503 + Retry-After. Serial fallbacks (max_concurrent = 1)
@@ -3620,7 +3926,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, us
                     &mut sc,
                     sid,
                     conv.as_deref(),
-                    shared.config.max_sessions,
+                    warm_cap,
                     priority,
                     &policy,
                     is_root,
@@ -3683,7 +3989,7 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, us
                         &mut sc,
                         sid,
                         conv.as_deref(),
-                        shared.config.max_sessions,
+                        warm_cap,
                         priority,
                         &policy,
                         is_root,
