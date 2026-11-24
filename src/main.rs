@@ -1797,9 +1797,47 @@ fn snapshot_bytes(model: &ModelConfig, sid: &str) -> u64 {
 }
 
 /// Fraction of `--cache-ram` the admitted rotation may occupy before we stop
-/// trusting the RAM prompt cache and fall back to the disk swap. Snapshot sizes
-/// understate the live entry (the MTP draft state rides along), so keep margin.
-const RAM_SWAP_MARGIN_PCT: u64 = 70;
+/// trusting the RAM prompt cache and fall back to the disk swap.
+///
+/// 50% (was 70%, measured 2026-11-24): the estimate below is now accurate for
+/// the live entry, which leaves this purely as headroom for the checkpoints,
+/// the queued-but-not-admitted sessions and llama.cpp's own bookkeeping. At 70%
+/// the cache sat at 14.3 GiB of 16.4 GiB and evicted entries
+/// (`making room for prompt cache entry`), and 6 of 31 RAM-warm skips missed.
+const RAM_SWAP_MARGIN_PCT: u64 = 50;
+
+/// Live RAM prompt-cache entry size relative to the on-disk snapshot.
+///
+/// Measured on the 3090 box (2026-11-24): a 136k-token conversation's snapshot
+/// file is 2,857 MiB while llama-server reports the live entry as
+/// `3,095.5 + 537.3 (draft) = 3,632.8 MiB`, and a 139k one is 3,975.5 MiB
+/// against a ~3,136 MiB file. The MTP draft state rides along in RAM but is
+/// saved compressed, so the file understates the live entry by ~1.28x.
+const RAM_ENTRY_INFLATION_PCT: u64 = 130;
+
+/// Bytes of RAM prompt cache a session is expected to occupy once served: the
+/// snapshot size scaled up to the live entry (draft KV included, see
+/// `RAM_ENTRY_INFLATION_PCT`).
+fn estimated_ram_bytes(model: &ModelConfig, sid: &str) -> u64 {
+    pct_of_bytes(snapshot_bytes(model, sid), RAM_ENTRY_INFLATION_PCT)
+}
+
+/// `pct` percent of `bytes`, rounded down. Multiply before dividing so a MiB-
+/// sized value does not lose precision to integer truncation.
+fn pct_of_bytes(bytes: u64, pct: u64) -> u64 {
+    bytes.saturating_mul(pct) / 100
+}
+
+/// The RAM prompt-cache budget the warm set may use, in bytes.
+fn ram_budget_bytes(budget_mib: u64) -> u64 {
+    pct_of_bytes(budget_mib.saturating_mul(1024 * 1024), RAM_SWAP_MARGIN_PCT)
+}
+
+/// `(total, limit)` for a set of already-inflated per-session sizes. Pure so
+/// the accounting is unit-testable without a backend or a slot directory.
+fn warm_set_bytes(sizes: &[u64], budget_mib: u64) -> (u64, u64) {
+    (sizes.iter().sum(), ram_budget_bytes(budget_mib))
+}
 
 /// True when the sessions we want the RAM prompt cache to keep warm — the
 /// current slot owner and every admitted session — fit `--cache-ram` with
@@ -1812,6 +1850,13 @@ fn ram_holds_warm_set(shared: &Shared, model: &ModelConfig) -> bool {
     let Some(budget_mib) = cache_ram_mib(model) else {
         return false;
     };
+    let sizes = warm_set_sizes(shared, model);
+    let (total, limit) = warm_set_bytes(&sizes, budget_mib);
+    total > 0 && total <= limit
+}
+
+/// Inflated per-session sizes for the admitted set plus the current owner.
+fn warm_set_sizes(shared: &Shared, model: &ModelConfig) -> Vec<u64> {
     let mut ids: Vec<String> = Vec::new();
     {
         let sc = shared.sched.lock().unwrap();
@@ -1822,10 +1867,15 @@ fn ram_holds_warm_set(shared: &Shared, model: &ModelConfig) -> bool {
     }
     ids.sort();
     ids.dedup();
+    ids.iter()
+        .map(|s| estimated_ram_bytes(model, s))
+        .filter(|b| *b > 0)
+        .collect()
+}
 
-    let total: u64 = ids.iter().map(|s| snapshot_bytes(model, s)).sum();
-    let limit = budget_mib.saturating_mul(1024 * 1024) / 100 * RAM_SWAP_MARGIN_PCT;
-    total > 0 && total <= limit
+/// The warm-set estimate in MiB, for the switch log line.
+fn warm_set_estimate_mib(shared: &Shared, model: &ModelConfig) -> u64 {
+    warm_set_sizes(shared, model).iter().sum::<u64>() / (1024 * 1024)
 }
 
 /// POST /slots/0?action=save|restore to the llama-server backend. Runs while the
@@ -2136,8 +2186,10 @@ fn maybe_swap_slot(
         && ram_holds_warm_set(shared, model)
     {
         eprintln!(
-            "  slotswap: '{}' — RAM-warm, skipping disk (warm set fits --cache-ram)",
-            sid
+            "  slotswap: '{}' — RAM-warm, skipping disk (warm set fits {} of {} MiB cache-ram)",
+            sid,
+            warm_set_estimate_mib(shared, model),
+            cache_ram_mib(model).unwrap_or(0)
         );
         shared.ram_ready.lock().unwrap().insert(sid.to_string());
         return true;
@@ -3875,8 +3927,8 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, us
                 if !ids.iter().any(|s| s == cand) {
                     ids.push(cand.to_string());
                 }
-                let total: u64 = ids.iter().map(|s| snapshot_bytes(&model, s)).sum();
-                let budget = mib.saturating_mul(1024 * 1024) / 100 * 90;
+                let total: u64 = ids.iter().map(|s| estimated_ram_bytes(&model, s)).sum();
+                let budget = pct_of_bytes(mib.saturating_mul(1024 * 1024), 90);
                 if total > budget && !admitted.is_empty() {
                     let cap = admitted.len().max(1).min(configured);
                     eprintln!(
@@ -4048,6 +4100,26 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, us
         // `: keepalive` comments every 10s) until the slot frees, and then runs.
         // A non-queued client (no session id, non-streaming) keeps the bounded
         // wait + retryable 503, because nothing is on the wire to keep it alive.
+        //
+        // A session that was *admitted* on arrival still has to wait here for
+        // the serial GPU lock, and before 2026-11-24 it fell through to the
+        // bounded `sched_hold_ms` wait and a 503 (9 of them in 2h under a
+        // 5-session fan-out, each retried by the client). Take the SSE head for
+        // a streaming client here too, so an admitted-but-blocked request joins
+        // the same keepalive queue instead of bouncing.
+        if client_can_queue && queued.is_none() {
+            match req_slot.take().and_then(begin_sse_stream) {
+                Some(w) => {
+                    queued = Some(w);
+                    eprintln!(
+                        "  queue: '{}' prio={} — SSE head sent, waiting for the GPU slot",
+                        sid.as_deref().unwrap_or("-"),
+                        priority.as_str()
+                    );
+                }
+                None => return, // client already gone
+            }
+        }
         let hold_cap = Duration::from_millis(shared.config.sched_hold_ms);
         let budget = hold_cap
             .saturating_sub(wait_start.elapsed())
@@ -4793,6 +4865,43 @@ mod tests {
             plan_swap(None, false, false, "s1", true),
             SwapPlan { save_prev: None, restore: false }
         );
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn ram_budget_is_half_of_cache_ram() {
+        // `--cache-ram 16384` -> 8 GiB may be occupied by the warm set.
+        assert_eq!(ram_budget_bytes(16384), 8192 * MIB);
+    }
+
+    #[test]
+    fn warm_set_does_not_fit_five_deep_sessions() {
+        // Measured 2026-11-24: five concurrent agent sessions whose snapshot
+        // files sum to 12.7 GiB. Inflated by 1.3x that is 16.5 GiB of live RAM
+        // entries, far past the 8 GiB budget, so the switch must take the disk
+        // swap instead of guessing RAM-warm.
+        let sizes = [3136, 2857, 2235, 3576, 926].map(|m| m * MIB);
+        let (total, limit) = warm_set_bytes(&sizes, 16384);
+        assert!(total > limit, "total {total} should exceed limit {limit}");
+    }
+
+    #[test]
+    fn warm_set_fits_two_small_sessions() {
+        // Two 1.1 GiB sessions (the median) stay well inside the budget.
+        let sizes = [1126 * MIB, 1126 * MIB];
+        let (total, limit) = warm_set_bytes(&sizes, 16384);
+        assert!(total <= limit);
+    }
+
+    #[test]
+    fn estimated_ram_bytes_inflates_the_snapshot() {
+        // A 2857 MiB snapshot was measured as a 3632 MiB live entry
+        // (3095.5 MiB state + 537.3 MiB draft). The inflated estimate must
+        // cover that and not run away from it.
+        let est = pct_of_bytes(2857 * MIB, RAM_ENTRY_INFLATION_PCT);
+        assert!(est >= 3632 * MIB, "estimate {est} must cover the live entry");
+        assert!(est < 4096 * MIB, "estimate {est} should stay near it");
     }
 
     #[test]
