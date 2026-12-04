@@ -3984,9 +3984,11 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, us
                     is_root,
                     Duration::from_secs(shared.config.child_lease_secs),
                 );
-            // Background never holds: hand the slot back to the client's queue
-            // immediately so interactive turns are not delayed by batch work.
-            if !admit && priority == Priority::Background {
+            // A non-streaming background request never holds: hand it back to
+            // the client's queue immediately. A streaming one queues like any
+            // other (it cannot evict a stronger lane, so interactive turns stay
+            // ahead): its 503 ended OpenCode subagents for good.
+            if !admit && priority == Priority::Background && !client_can_queue {
                 drop(sc);
                 eprintln!(
                     "  reject[sched] 503 (session '{}' prio=background, warm set busy, retry {}s)",
