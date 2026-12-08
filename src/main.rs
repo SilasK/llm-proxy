@@ -881,6 +881,10 @@ struct Shared {
     /// spawn/kill/adopt. The proxy cannot query llama.cpp's prompt cache, so it
     /// tracks presence itself; the disk swap is skipped only for these sessions.
     ram_ready: Mutex<HashSet<String>>,
+    /// Last observed prompt size per conversation, from the response usage
+    /// block. Sizes the RAM entry of a conversation that has no snapshot yet
+    /// (see `estimated_ram_bytes`).
+    prompt_tokens: Mutex<HashMap<String, u64>>,
     /// Sessions whose KV currently sitting in the slot is *not* their own
     /// continuation (a title/aux call, an edited message or an undo re-evaluated
     /// the prompt from a different prefix). Saving that slot would overwrite the
@@ -1815,11 +1819,42 @@ const RAM_SWAP_MARGIN_PCT: u64 = 50;
 /// saved compressed, so the file understates the live entry by ~1.28x.
 const RAM_ENTRY_INFLATION_PCT: u64 = 130;
 
-/// Bytes of RAM prompt cache a session is expected to occupy once served: the
-/// snapshot size scaled up to the live entry (draft KV included, see
+/// Per-token size of a saved sequence state, measured on this box.
+///
+/// Qwen4-35B-A3B: a 106k-token conversation saves a 1.42 GB file, i.e. ~13.4
+/// KiB/token (the 27B hybrid was ~22 KiB/token). Used only as a fallback for a
+/// conversation that has no snapshot on disk yet, so a small over-estimate is
+/// safe: it takes the disk path rather than guessing RAM-warm.
+const SNAPSHOT_BYTES_PER_TOKEN: u64 = 13_600;
+
+/// Bytes of RAM prompt cache a conversation is expected to occupy once served:
+/// the snapshot size scaled up to the live entry (draft KV included, see
 /// `RAM_ENTRY_INFLATION_PCT`).
-fn estimated_ram_bytes(model: &ModelConfig, sid: &str) -> u64 {
-    pct_of_bytes(snapshot_bytes(model, sid), RAM_ENTRY_INFLATION_PCT)
+///
+/// A conversation with no snapshot yet (first switch-out never happened, or the
+/// file was pruned) used to estimate as 0, so a rotation of brand-new deep
+/// subagents looked tiny and the switch skipped the disk. 2026-12-08: the day
+/// before, 633 such skips ran against an estimate of 2.7 of 8 GiB while the
+/// entries were 1.4-2.6 GB each, and 149 requests paid a full 30-50s prefill.
+/// Fall back to the last observed prompt size instead; `None` means neither is
+/// known, and the caller must not trust the RAM cache.
+fn estimated_ram_bytes(
+    model: &ModelConfig,
+    sid: &str,
+    prompt_tokens: Option<u64>,
+) -> Option<u64> {
+    let snap = snapshot_bytes(model, sid);
+    if snap > 0 {
+        return Some(pct_of_bytes(snap, RAM_ENTRY_INFLATION_PCT));
+    }
+    let toks = prompt_tokens?;
+    if toks == 0 {
+        return None;
+    }
+    Some(pct_of_bytes(
+        toks.saturating_mul(SNAPSHOT_BYTES_PER_TOKEN),
+        RAM_ENTRY_INFLATION_PCT,
+    ))
 }
 
 /// `pct` percent of `bytes`, rounded down. Multiply before dividing so a MiB-
@@ -1850,13 +1885,19 @@ fn ram_holds_warm_set(shared: &Shared, model: &ModelConfig) -> bool {
     let Some(budget_mib) = cache_ram_mib(model) else {
         return false;
     };
-    let sizes = warm_set_sizes(shared, model);
+    // A conversation whose size is unknown (no snapshot, never seen a prompt)
+    // must not be assumed to fit: that is how a RAM-warm skip turned into a
+    // full re-prefill.
+    let Some(sizes) = warm_set_sizes(shared, model) else {
+        return false;
+    };
     let (total, limit) = warm_set_bytes(&sizes, budget_mib);
     total > 0 && total <= limit
 }
 
 /// Inflated per-session sizes for the admitted set plus the current owner.
-fn warm_set_sizes(shared: &Shared, model: &ModelConfig) -> Vec<u64> {
+/// `None` when any of them cannot be sized (see `estimated_ram_bytes`).
+fn warm_set_sizes(shared: &Shared, model: &ModelConfig) -> Option<Vec<u64>> {
     let mut ids: Vec<String> = Vec::new();
     {
         let sc = shared.sched.lock().unwrap();
@@ -1867,15 +1908,18 @@ fn warm_set_sizes(shared: &Shared, model: &ModelConfig) -> Vec<u64> {
     }
     ids.sort();
     ids.dedup();
+    let prompt_tokens = shared.prompt_tokens.lock().unwrap();
     ids.iter()
-        .map(|s| estimated_ram_bytes(model, s))
-        .filter(|b| *b > 0)
+        .map(|s| estimated_ram_bytes(model, s, prompt_tokens.get(s).copied()))
         .collect()
 }
 
-/// The warm-set estimate in MiB, for the switch log line.
+/// The warm-set estimate in MiB, for the switch log line. Only called on the
+/// RAM-warm path, where every size is known.
 fn warm_set_estimate_mib(shared: &Shared, model: &ModelConfig) -> u64 {
-    warm_set_sizes(shared, model).iter().sum::<u64>() / (1024 * 1024)
+    warm_set_sizes(shared, model)
+        .map(|sizes| sizes.iter().sum::<u64>() / (1024 * 1024))
+        .unwrap_or(0)
 }
 
 /// POST /slots/0?action=save|restore to the llama-server backend. Runs while the
@@ -2458,6 +2502,27 @@ fn prune_slots(shared: &Shared) {
             } else {
                 break;
             }
+        }
+    }
+
+    // 3) Drop prompt-size bookkeeping for conversations that no longer have a
+    //    snapshot, so the map cannot grow without bound. A conversation that
+    //    is still warm is re-measured on its next response anyway.
+    {
+        let mut known = shared.prompt_tokens.lock().unwrap();
+        if !known.is_empty() {
+            let mut have: HashSet<String> = HashSet::new();
+            for &dir in &dirs {
+                if let Ok(rd) = fs::read_dir(dir) {
+                    for e in rd.flatten() {
+                        let n = e.file_name().to_string_lossy().to_string();
+                        if let Some(stem) = n.strip_suffix(".bin") {
+                            have.insert(stem.to_string());
+                        }
+                    }
+                }
+            }
+            known.retain(|sid, _| have.contains(sid));
         }
     }
 
@@ -3524,6 +3589,15 @@ fn forward_llm(
                             let (Some(p), Some(c)) = (prompt, cached) else {
                                 return;
                             };
+                            // Remember the prompt size for the RAM estimate: a
+                            // conversation with no snapshot yet is sized from it
+                            // instead of counting as 0 bytes.
+                            if p > 0 {
+                                sh.prompt_tokens
+                                    .lock()
+                                    .unwrap()
+                                    .insert(s.clone(), p);
+                            }
                             if p < DIVERGENCE_MIN_PROMPT {
                                 return;
                             }
@@ -3927,15 +4001,37 @@ fn handle_llm(shared: Arc<Shared>, request: tiny_http::Request, path: String, us
                 if !ids.iter().any(|s| s == cand) {
                     ids.push(cand.to_string());
                 }
-                let total: u64 = ids.iter().map(|s| estimated_ram_bytes(&model, s)).sum();
+                // A conversation that cannot be sized (no snapshot, no prompt
+                // seen yet) must count as "does not fit": admitting it on a
+                // guess is how a warm spot got evicted and re-prefilled.
+                let (total, unknown) = {
+                    let toks = shared.prompt_tokens.lock().unwrap();
+                    let mut total = 0u64;
+                    let mut unknown = false;
+                    for s in &ids {
+                        match estimated_ram_bytes(&model, s, toks.get(s).copied()) {
+                            Some(b) => total = total.saturating_add(b),
+                            None => {
+                                unknown = true;
+                                break;
+                            }
+                        }
+                    }
+                    (total, unknown)
+                };
                 let budget = pct_of_bytes(mib.saturating_mul(1024 * 1024), 90);
-                if total > budget && !admitted.is_empty() {
+                if (unknown || total > budget) && !admitted.is_empty() {
                     let cap = admitted.len().max(1).min(configured);
+                    let sized = if unknown {
+                        format!("{}+unknown", total / (1024 * 1024 * 1024))
+                    } else {
+                        format!("{}", total / (1024 * 1024 * 1024))
+                    };
                     eprintln!(
                         "  sched: warm cap {} (admitted {} + this session = {} GiB > {} GiB cache budget)",
                         cap,
                         admitted.len(),
-                        total / (1024 * 1024 * 1024),
+                        sized,
                         budget / (1024 * 1024 * 1024)
                     );
                     cap
@@ -4530,6 +4626,7 @@ fn main() {
         priority: Mutex::new(HashMap::new()),
         slot_swap: Mutex::new(SlotSwap::default()),
         ram_ready: Mutex::new(HashSet::new()),
+        prompt_tokens: Mutex::new(HashMap::new()),
         ram_miss: Mutex::new(HashSet::new()),
         restore_applied: Mutex::new(HashSet::new()),
         snapshot_bad: Mutex::new(HashSet::new()),
@@ -4740,6 +4837,7 @@ mod tests {
             priority: Mutex::new(HashMap::new()),
             slot_swap: Mutex::new(SlotSwap::default()),
             ram_ready: Mutex::new(HashSet::new()),
+            prompt_tokens: Mutex::new(HashMap::new()),
             ram_miss: Mutex::new(HashSet::new()),
             restore_applied: Mutex::new(HashSet::new()),
             snapshot_bad: Mutex::new(HashSet::new()),
@@ -4904,6 +5002,49 @@ mod tests {
         let est = pct_of_bytes(2857 * MIB, RAM_ENTRY_INFLATION_PCT);
         assert!(est >= 3632 * MIB, "estimate {est} must cover the live entry");
         assert!(est < 4096 * MIB, "estimate {est} should stay near it");
+    }
+
+    fn model_with_slot_dir(dir: &str) -> ModelConfig {
+        let data = format!(
+            r#"{{"name":"m","engine":"llamacpp","port":8085,"model_path":"/m.gguf",
+                 "slot_save_path":"{}","extra_flags":["--cache-ram","8192"]}}"#,
+            dir
+        );
+        serde_json::from_str(&data).unwrap()
+    }
+
+    #[test]
+    fn unknown_size_never_fits_the_warm_set() {
+        // No snapshot and no prompt seen: the conversation cannot be sized, so
+        // the caller must take the disk path instead of guessing RAM-warm.
+        // 2026-12-08: 633 skips ran against a 2.7-of-8-GiB estimate while the
+        // real entries were 1.4-2.6 GB each.
+        let model = model_with_slot_dir("/nonexistent-slots-for-test");
+        assert_eq!(estimated_ram_bytes(&model, "ses_x", None), None);
+        // A snapshot that exists on disk always wins.
+        let dir = std::env::temp_dir().join(format!("llm-proxy-est-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::File::create(dir.join("ses_y.bin"))
+            .unwrap()
+            .set_len(1000 * MIB)
+            .unwrap();
+        let model = model_with_slot_dir(dir.to_str().unwrap());
+        let by_file = estimated_ram_bytes(&model, "ses_y", Some(1)).unwrap();
+        assert_eq!(by_file, pct_of_bytes(1000 * MIB, RAM_ENTRY_INFLATION_PCT));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_size_sizes_a_conversation_without_a_snapshot() {
+        // A brand-new deep subagent has no `.bin` yet. Its last prompt size is
+        // the only signal, and it must not estimate as zero bytes.
+        let model = model_with_slot_dir("/nonexistent-slots-for-test");
+        let est = estimated_ram_bytes(&model, "ses_z", Some(100_000)).unwrap();
+        assert_eq!(
+            est,
+            pct_of_bytes(100_000 * SNAPSHOT_BYTES_PER_TOKEN, RAM_ENTRY_INFLATION_PCT)
+        );
+        assert!(est > 1500 * MIB, "100k tokens must not look cheap: {est}");
     }
 
     #[test]
